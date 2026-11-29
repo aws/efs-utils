@@ -16,6 +16,9 @@ pub enum ConnectError {
     Tls(#[from] s2n_tls::error::Error),
     #[error("Connect attempt failed - Timeout")]
     Timeout,
+    /// The caller is not authorized to connect. Not recoverable by retrying.
+    #[error("Connect attempt failed - Access denied")]
+    AccessDenied,
 }
 
 #[derive(Debug, ThisError)]

@@ -21,7 +21,15 @@ except ImportError:
 from efs_utils_common.constants import (
     CONFIG_FILE,
     CONFIG_SECTION,
+    CONNECTION_MODE_AUTO,
+    CONNECTION_MODE_ENDPOINT,
+    CONNECTION_MODE_ENDPOINTS,
+    CONNECTION_MODE_ITEM,
+    CONNECTION_MODES,
     DEFAULT_URL_REQUEST_TIMEOUT_SEC,
+    ENDPOINT_IP_ADDRESS_FAMILIES,
+    ENDPOINT_IP_ADDRESS_FAMILY_AUTO,
+    ENDPOINT_IP_ADDRESS_FAMILY_ITEM,
     LOG_DIR,
     LOG_FILE,
     MOUNT_TYPE_EFS,
@@ -30,6 +38,7 @@ from efs_utils_common.constants import (
     URL_REQUEST_TIMEOUT_ITEM,
 )
 from efs_utils_common.context import MountContext
+from efs_utils_common.error_reporting import fatal_error
 
 
 def get_config_file_path():
@@ -80,6 +89,48 @@ def is_ocsp_enabled(config, options):
         return get_boolean_config_item_value(
             config, CONFIG_SECTION, "stunnel_check_cert_validity", default_value=False
         )
+
+
+def get_connection_mode(config):
+    """How the mount is allowed to reach the file system: a mount target, an endpoint,
+    or whichever is available."""
+    mode = config.get(
+        CONFIG_SECTION, CONNECTION_MODE_ITEM, fallback=CONNECTION_MODE_AUTO
+    )
+    if mode == CONNECTION_MODE_ENDPOINTS:
+        mode = CONNECTION_MODE_ENDPOINT
+    if mode not in CONNECTION_MODES:
+        fatal_error(
+            'Invalid "%s" in %s: %r. Expected one of: %s'
+            % (
+                CONNECTION_MODE_ITEM,
+                get_config_file_path(),
+                mode,
+                ", ".join(CONNECTION_MODES),
+            )
+        )
+    return mode
+
+
+def get_endpoint_ip_address_family(config):
+    """Which IP address family an endpoint mount may use to reach the file
+    system: IPv4, IPv6, or either."""
+    family = config.get(
+        CONFIG_SECTION,
+        ENDPOINT_IP_ADDRESS_FAMILY_ITEM,
+        fallback=ENDPOINT_IP_ADDRESS_FAMILY_AUTO,
+    )
+    if family not in ENDPOINT_IP_ADDRESS_FAMILIES:
+        fatal_error(
+            'Invalid "%s" in %s: %r. Expected one of: %s'
+            % (
+                ENDPOINT_IP_ADDRESS_FAMILY_ITEM,
+                get_config_file_path(),
+                family,
+                ", ".join(ENDPOINT_IP_ADDRESS_FAMILIES),
+            )
+        )
+    return family
 
 
 def get_int_value_from_config_file(config, config_name, default_config_value):

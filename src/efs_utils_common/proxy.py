@@ -30,6 +30,7 @@ from efs_utils_common.certificate_utils import create_certificate, get_private_k
 from efs_utils_common.config_utils import (
     get_boolean_config_item_value,
     get_config_file_path,
+    get_endpoint_ip_address_family,
     get_int_value_from_config_file,
     is_ocsp_enabled,
 )
@@ -49,9 +50,14 @@ from efs_utils_common.constants import (
     EFS_PROXY_TLS_OPTION,
     EFS_PROXY_WORKER_THREADS_ITEM,
     EFS_PROXY_WORKER_THREADS_OPTION,
+    EFS_SERVICE_NAME,
     LOG_DIR,
     MOUNT_TYPE_S3FILES,
+    NETWORK_ORIGIN_AWS,
+    NETWORK_ORIGIN_EXTERNAL,
+    NETWORK_ORIGIN_ITEM,
     PROXY_CONFIG_SECTION,
+    SERVICE_API_ENDPOINT_URL_ENV,
     SKIP_NO_SO_BINDTODEVICE_RELEASES,
     STATE_FILE_DIR,
     USE_FIPS_ENDPOINT_STATE_KEY,
@@ -453,6 +459,38 @@ def write_stunnel_config_file(
         efs_config["libwrap"] = "no"
 
     if efs_proxy_enabled:
+        if "endpoint_mode" in options:
+            efs_config["endpoint_mode"] = options["endpoint_mode"]
+            efs_config["endpoint_ip_address_family"] = get_endpoint_ip_address_family(
+                config
+            )
+        if "client_az" in options:
+            efs_config["client_az"] = options["client_az"]
+
+        # Configured network_origin takes priority over the resolver-inferred origin
+        network_origin = MountContext().network_origin_inferred
+        config_network_origin = config.get(
+            CONFIG_SECTION, NETWORK_ORIGIN_ITEM, fallback=None
+        )
+        if config_network_origin in (NETWORK_ORIGIN_AWS, NETWORK_ORIGIN_EXTERNAL):
+            network_origin = config_network_origin
+        if network_origin in (
+            NETWORK_ORIGIN_AWS,
+            NETWORK_ORIGIN_EXTERNAL,
+        ):
+            efs_config["network_origin"] = network_origin
+
+        efs_config["mount_session_cache_path"] = os.path.join(
+            state_file_dir,
+            mount_filename + "+",
+            "mount_session_cache.json",
+        )
+        service_api_endpoint_url = os.environ.get(
+            SERVICE_API_ENDPOINT_URL_ENV[MountContext().service or EFS_SERVICE_NAME]
+        )
+        if service_api_endpoint_url:
+            efs_config["service_api_endpoint_url"] = service_api_endpoint_url
+
         efs_config["retry_nfs_mount_command_timeout_sec"] = (
             get_int_value_from_config_file(
                 config,
@@ -488,7 +526,13 @@ def write_stunnel_config_file(
         if "nos3readcache" in options:
             efs_config["readahead_cache_enabled"] = "no"
         set_telemetry_config(efs_config, config)
+        # Tell efs-proxy which service this mount targets (EFS vs S3 Files) so it can shape
+        # the CreateMountSession request.
+        if MountContext().service:
+            efs_config["service_type"] = MountContext().service
         efs_config["fs_id"] = fs_id
+        if MountContext().fs_arn:
+            efs_config["fs_arn"] = MountContext().fs_arn
         efs_config["region"] = region
         efs_config["efs_utils_version"] = VERSION
 

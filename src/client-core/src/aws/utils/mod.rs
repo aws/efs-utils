@@ -1,5 +1,11 @@
 //! AWS utility functions
-//!
+
+#[cfg(feature = "endpoint")]
+mod mount_session;
+#[cfg(feature = "endpoint")]
+pub use mount_session::*;
+
+pub use super::sni::conn_id_from_token;
 
 /// Get EC2 instance ID using IMDSv2
 /// As recommended in <https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instancedata-data-retrieval.html>

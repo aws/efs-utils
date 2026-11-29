@@ -14,13 +14,13 @@ use crate::{
     config_parser::ProxyConfig,
     connections::PartitionFinder,
     controller::{Controller, DEFAULT_SCALE_UP_CONFIG},
-    error::RpcError,
+    error::{ConnectError, RpcError},
     nfs::{
         nfs4_1_xdr,
         nfs_compound::{NfsMetadata, RefNfsCompoundInfo},
     },
     proxy_identifier::ProxyIdentifier,
-    status_reporter::create_status_channel,
+    status_reporter::{create_status_channel, StatusRequester},
     tls::{create_config_builder, InsecureAcceptAllCertificatesHandler, TlsConfig},
 };
 use anyhow::Result;
@@ -29,7 +29,7 @@ use rand::{Rng, RngCore};
 use s2n_tls::config::Config;
 use std::net::SocketAddr;
 use std::os::unix::io::RawFd;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use std::{io::Cursor, path::Path};
@@ -65,7 +65,13 @@ pub async fn create_tcp_stream() -> (TcpStream, TcpStream) {
 }
 
 pub async fn get_client_config() -> Result<Config> {
-    let tls_config = TlsConfig::new_from_config(&get_test_config()).await?;
+    let proxy_config = get_test_config();
+    let tls_config = TlsConfig::new_from_config(
+        &proxy_config,
+        &proxy_config.nested_config.mount_target_addr,
+        None,
+    )
+    .await?;
     let builder = create_config_builder(&tls_config);
 
     let config = builder.build()?;
@@ -73,7 +79,13 @@ pub async fn get_client_config() -> Result<Config> {
 }
 
 pub async fn get_server_config() -> Result<Config> {
-    let tls_config = TlsConfig::new_from_config(&get_test_config()).await?;
+    let proxy_config = get_test_config();
+    let tls_config = TlsConfig::new_from_config(
+        &proxy_config,
+        &proxy_config.nested_config.mount_target_addr,
+        None,
+    )
+    .await?;
     let mut builder = create_config_builder(&tls_config);
 
     // Accept all client certificates
@@ -164,6 +176,25 @@ pub fn generate_rpc_msg_fragments(size: usize, num_fragments: usize) -> (bytes::
     assert_eq!(data_buffer.len(), (num_fragments * 4) + data.len());
 
     (data_buffer, data)
+}
+
+/// Serialized NFSv4 NULL call with `xid`, including the record marker.
+pub fn create_nfs_null_call(xid: u32) -> Vec<u8> {
+    use onc_rpc::{auth::AuthFlavor, CallBody, MessageType, RpcMessage};
+
+    RpcMessage::new(
+        xid,
+        MessageType::Call(CallBody::new(
+            crate::rpc::rpc::NFS_PROGRAM,
+            4,
+            0,
+            AuthFlavor::AuthNone::<Vec<u8>>(None),
+            AuthFlavor::AuthNone::<Vec<u8>>(None),
+            Vec::new(),
+        )),
+    )
+    .serialise()
+    .expect("NULL call serializes")
 }
 
 pub fn generate_partition_id() -> awsfile_prot::NfsStatePartitionId {
@@ -368,6 +399,8 @@ pub async fn make_test_controller(
 // past peek()), then fails fast so the controller loops back to accept().
 pub struct SignalingPartitionFinder {
     pub reached_establish: mpsc::UnboundedSender<()>,
+    // Succeed with a connection the peer has already closed, instead of failing.
+    pub dead_stream: bool,
 }
 
 #[async_trait::async_trait]
@@ -391,6 +424,9 @@ impl PartitionFinder<TcpStream> for SignalingPartitionFinder {
         crate::error::ConnectError,
     > {
         let _ = self.reached_establish.send(());
+        if self.dead_stream {
+            return Ok((accept_loopback_stream().await, None, None));
+        }
         Err(crate::error::ConnectError::Timeout)
     }
 }
@@ -403,7 +439,21 @@ pub async fn make_signaling_controller() -> (
     Controller<TcpStream>,
     mpsc::UnboundedReceiver<()>,
 ) {
-    let (_status_requester, status_reporter) = create_status_channel();
+    let (addr, controller, rx, _status_requester) = make_signaling_controller_with(false).await;
+    (addr, controller, rx)
+}
+
+// Also returns the status requester, which must stay alive while the controller runs an
+// incarnation.
+pub async fn make_signaling_controller_with(
+    dead_stream: bool,
+) -> (
+    SocketAddr,
+    Controller<TcpStream>,
+    mpsc::UnboundedReceiver<()>,
+    StatusRequester,
+) {
+    let (status_requester, status_reporter) = create_status_channel();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = mpsc::unbounded_channel();
@@ -413,6 +463,7 @@ pub async fn make_signaling_controller() -> (
         listener,
         partition_finder: Arc::new(SignalingPartitionFinder {
             reached_establish: tx,
+            dead_stream,
         }),
         proxy_id: ProxyIdentifier::new(),
         scale_up_attempt_count: 0,
@@ -427,5 +478,69 @@ pub async fn make_signaling_controller() -> (
         consecutive_connect_failures: 0,
         peer_verifier: |_, _| crate::peer_owner::PeerVerdict::Admit,
     };
-    (addr, controller, rx)
+    (addr, controller, rx, status_requester)
+}
+
+/// Bind a loopback listener, connect to it, and return the accepted server-side stream
+async fn accept_loopback_stream() -> TcpStream {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _client = TcpStream::connect(addr).await.unwrap();
+    let (server, _) = listener.accept().await.unwrap();
+    server
+}
+
+pub struct MockSuccessPartitionFinder;
+
+#[async_trait::async_trait]
+impl PartitionFinder<TcpStream> for MockSuccessPartitionFinder {
+    async fn create_connect_future(
+        &self,
+    ) -> futures::future::BoxFuture<'static, Result<TcpStream, ConnectError>> {
+        Box::pin(async { Ok(accept_loopback_stream().await) })
+    }
+}
+
+pub struct MockFailPartitionFinder;
+
+#[async_trait::async_trait]
+impl PartitionFinder<TcpStream> for MockFailPartitionFinder {
+    async fn create_connect_future(
+        &self,
+    ) -> futures::future::BoxFuture<'static, Result<TcpStream, ConnectError>> {
+        Box::pin(async { Err(ConnectError::Timeout) })
+    }
+}
+
+/// A partition finder that fails its first `fail_first_n` connect attempts and succeeds after
+pub struct MockFailThenSucceedPartitionFinder {
+    fail_first_n: usize,
+    calls: Arc<AtomicUsize>,
+}
+
+impl MockFailThenSucceedPartitionFinder {
+    pub fn new(fail_first_n: usize) -> Self {
+        Self {
+            fail_first_n,
+            calls: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub fn call_count(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl PartitionFinder<TcpStream> for MockFailThenSucceedPartitionFinder {
+    async fn create_connect_future(
+        &self,
+    ) -> futures::future::BoxFuture<'static, Result<TcpStream, ConnectError>> {
+        let prior = self.calls.fetch_add(1, Ordering::SeqCst);
+        if prior < self.fail_first_n {
+            Box::pin(async { Err(ConnectError::Timeout) })
+        } else {
+            Box::pin(async { Ok(accept_loopback_stream().await) })
+        }
+    }
 }

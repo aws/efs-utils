@@ -229,7 +229,13 @@ async fn run(args: Args) {
     let listener = listener_for(args.listen_fd, &proxy_config.nested_config.listen_addr).await;
 
     let controller_handle = if args.tls {
-        let tls_config = match get_tls_config(&proxy_config).await {
+        let tls_config = match get_tls_config(
+            &proxy_config,
+            &proxy_config.nested_config.mount_target_addr,
+            None,
+        )
+        .await
+        {
             Ok(config) => Arc::new(Mutex::new(config)),
             Err(e) => panic!("Failed to obtain TLS config:{}", e),
         };
@@ -239,7 +245,7 @@ async fn run(args: Args) {
         let controller = Controller::with_listener(
             listener,
             proxy_config.clone(),
-            Arc::new(TlsPartitionFinder::new(tls_config)),
+            Arc::new(TlsPartitionFinder::new(tls_config.clone())),
             status_reporter,
             cw_publisher.clone(),
         );
@@ -247,6 +253,7 @@ async fn run(args: Args) {
             sigterm_cancellation_token.clone(),
             AwsFileRpcClient,
             S3ClientStandardBuilder,
+            Some(tls_config),
         ))
     } else {
         let controller = Controller::with_listener(
@@ -262,6 +269,7 @@ async fn run(args: Args) {
             sigterm_cancellation_token.clone(),
             AwsFileRpcClient,
             S3ClientStandardBuilder,
+            None,
         ))
     };
 
@@ -311,7 +319,9 @@ fn run_sighup_handler(proxy_config: ProxyConfig, tls_config: Arc<Mutex<TlsConfig
 
             debug!("Received SIGHUP");
             let mut locked_config = tls_config.lock().await;
-            match get_tls_config(&proxy_config).await {
+            let mount_address = locked_config.remote_addr.clone();
+            let mount_token = locked_config.endpoint_mount_token.clone();
+            match get_tls_config(&proxy_config, &mount_address, mount_token).await {
                 Ok(config) => *locked_config = config,
                 Err(e) => panic!("Failed to acquire TLS config. {}", e),
             }

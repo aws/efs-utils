@@ -11,6 +11,8 @@ import efs_utils_common
 import efs_utils_common.context as context
 import mount_efs
 import mount_efs.dns_resolver as dns_resolver
+import mount_s3files
+import mount_s3files.dns_resolver as s3files_dns_resolver
 
 from .. import utils
 
@@ -71,6 +73,7 @@ def setup(mocker):
     mount_context = context.MountContext()
     mount_context.reset()
     mount_context.fqdn_regex_pattern = mount_efs.FQDN_REGEX_PATTERN
+    mount_context.service = efs_utils_common.constants.EFS_SERVICE_NAME
     yield mount_context
     mount_context.reset()
 
@@ -104,6 +107,13 @@ def _get_mock_config(
             str(fallback_to_mount_target_ip_address),
         )
 
+    # These tests exercise the legacy DNS path, so keep them off endpoints
+    config.set(
+        efs_utils_common.constants.CONFIG_SECTION,
+        efs_utils_common.constants.CONNECTION_MODE_ITEM,
+        efs_utils_common.constants.CONNECTION_MODE_MOUNT_TARGET,
+    )
+
     return config
 
 
@@ -123,8 +133,8 @@ def _mock_getaddrinfo_return(canonname, family=socket.AF_INET, ip="93.184.216.34
 
 def test_match_device_correct_descriptors_cname_dns_suffix_override_region(mocker):
     get_dns_name_mock = mocker.patch(
-        "mount_efs.dns_resolver.get_dns_name_and_fallback_mount_target_ip_address",
-        return_value=("fs-deadbeef.efs.cn-north-1.amazonaws.com.cn", None),
+        "mount_efs.dns_resolver.get_dns_name",
+        return_value="fs-deadbeef.efs.cn-north-1.amazonaws.com.cn",
     )
     getaddrinfo_mock = mocker.patch(
         "socket.getaddrinfo",
@@ -145,8 +155,8 @@ def test_match_device_correct_descriptors_cname_dns_adc_suffix(mocker):
     """ADC regions use DNS suffixes with hyphens (e.g. cloud.adc-e.uk)"""
     adc_dns_name = "fs-deadbeef.efs.eu-isoe-west-1.cloud.adc-e.uk"
     get_dns_name_mock = mocker.patch(
-        "mount_efs.dns_resolver.get_dns_name_and_fallback_mount_target_ip_address",
-        return_value=(adc_dns_name, None),
+        "mount_efs.dns_resolver.get_dns_name",
+        return_value=adc_dns_name,
     )
     getaddrinfo_mock = mocker.patch(
         "socket.getaddrinfo",
@@ -165,8 +175,8 @@ def test_match_device_correct_descriptors_cname_dns_adc_suffix(mocker):
 
 def test_match_device_correct_descriptors_cname_dns_primary(mocker):
     get_dns_name_mock = mocker.patch(
-        "mount_efs.dns_resolver.get_dns_name_and_fallback_mount_target_ip_address",
-        return_value=("fs-deadbeef.efs.us-east-1.amazonaws.com", None),
+        "mount_efs.dns_resolver.get_dns_name",
+        return_value="fs-deadbeef.efs.us-east-1.amazonaws.com",
     )
     getaddrinfo_mock = mocker.patch(
         "socket.getaddrinfo",
@@ -185,8 +195,8 @@ def test_match_device_correct_descriptors_cname_dns_primary(mocker):
 
 def test_match_device_correct_descriptors_cname_dns_secondary(mocker):
     get_dns_name_mock = mocker.patch(
-        "mount_efs.dns_resolver.get_dns_name_and_fallback_mount_target_ip_address",
-        return_value=("fs-deadbeef.efs.us-east-1.amazonaws.com", None),
+        "mount_efs.dns_resolver.get_dns_name",
+        return_value="fs-deadbeef.efs.us-east-1.amazonaws.com",
     )
     getaddrinfo_mock = mocker.patch(
         "socket.getaddrinfo",
@@ -205,8 +215,8 @@ def test_match_device_correct_descriptors_cname_dns_secondary(mocker):
 
 def test_match_device_correct_descriptors_cname_dns_tertiary(mocker):
     get_dns_name_mock = mocker.patch(
-        "mount_efs.dns_resolver.get_dns_name_and_fallback_mount_target_ip_address",
-        return_value=("fs-deadbeef.efs.us-east-1.amazonaws.com", None),
+        "mount_efs.dns_resolver.get_dns_name",
+        return_value="fs-deadbeef.efs.us-east-1.amazonaws.com",
     )
     getaddrinfo_mock = mocker.patch(
         "socket.getaddrinfo",
@@ -225,8 +235,8 @@ def test_match_device_correct_descriptors_cname_dns_tertiary(mocker):
 
 def test_match_device_correct_descriptors_cname_dns_amongst_invalid(mocker):
     get_dns_name_mock = mocker.patch(
-        "mount_efs.dns_resolver.get_dns_name_and_fallback_mount_target_ip_address",
-        return_value=("fs-deadbeef.efs.us-east-1.amazonaws.com", None),
+        "mount_efs.dns_resolver.get_dns_name",
+        return_value="fs-deadbeef.efs.us-east-1.amazonaws.com",
     )
     getaddrinfo_mock = mocker.patch(
         "socket.getaddrinfo",
@@ -312,8 +322,8 @@ def test_match_device_resolve_to_invalid_efs_dns_name(mocker, capsys):
 
 def test_match_device_resolve_to_unexpected_efs_dns_name(mocker, capsys):
     get_dns_name_mock = mocker.patch(
-        "mount_efs.dns_resolver.get_dns_name_and_fallback_mount_target_ip_address",
-        return_value=("fs-deadbeef.efs.us-west-1.amazonaws.com", None),
+        "mount_efs.dns_resolver.get_dns_name",
+        return_value="fs-deadbeef.efs.us-west-1.amazonaws.com",
     )
     getaddrinfo_mock = mocker.patch(
         "socket.getaddrinfo",
@@ -345,14 +355,8 @@ def test_match_device_fqdn_same_as_dns_name(mocker, capsys):
     assert FS_ID == efs_fqdn_match.group("fs_id")
 
     config = _get_mock_config()
-    (
-        expected_dns_name,
-        ip_address,
-    ) = dns_resolver.get_dns_name_and_fallback_mount_target_ip_address(
-        config, FS_ID, DEFAULT_NFS_OPTIONS
-    )
+    expected_dns_name = dns_resolver.get_dns_name(config, FS_ID, DEFAULT_NFS_OPTIONS)
     assert dns_name == expected_dns_name
-    assert None == ip_address
 
     for device, (fs_id, path, az) in CORRECT_DEVICE_DESCRIPTORS_CNAME_DNS:
         assert (fs_id, path, az) == dns_resolver.match_device(
@@ -372,14 +376,8 @@ def test_match_device_fqdn_same_as_dns_name_with_az(mocker, capsys):
     assert FS_ID == efs_fqdn_match.group("fs_id")
 
     config = _get_mock_config()
-    (
-        expected_dns_name,
-        ip_address,
-    ) = dns_resolver.get_dns_name_and_fallback_mount_target_ip_address(
-        config, FS_ID, OPTIONS_WITH_AZ
-    )
+    expected_dns_name = dns_resolver.get_dns_name(config, FS_ID, OPTIONS_WITH_AZ)
     assert dns_name == expected_dns_name
-    assert None == ip_address
     for device, (fs_id, path, az) in CORRECT_DEVICE_DESCRIPTORS_CNAME_DNS_WITH_AZ:
         assert (fs_id, path, az) == dns_resolver.match_device(
             config, device, OPTIONS_WITH_AZ
@@ -393,8 +391,8 @@ def test_match_device_with_az_dns_name_mount_az_not_in_option(mocker):
     dns_name = "us-east-1a.fs-deadbeef.efs.us-east-1.amazonaws.com"
     config = _get_mock_config()
     get_dns_name_mock = mocker.patch(
-        "mount_efs.dns_resolver.get_dns_name_and_fallback_mount_target_ip_address",
-        return_value=(dns_name, None),
+        "mount_efs.dns_resolver.get_dns_name",
+        return_value=dns_name,
     )
     getaddrinfo_mock = mocker.patch(
         "socket.getaddrinfo",
@@ -414,8 +412,8 @@ def test_match_device_with_az_dns_name_mount_az_in_option(mocker):
     dns_name = "us-east-1a.fs-deadbeef.efs.us-east-1.amazonaws.com"
     config = _get_mock_config()
     get_dns_name_mock = mocker.patch(
-        "mount_efs.dns_resolver.get_dns_name_and_fallback_mount_target_ip_address",
-        return_value=(dns_name, None),
+        "mount_efs.dns_resolver.get_dns_name",
+        return_value=dns_name,
     )
     getaddrinfo_mock = mocker.patch(
         "socket.getaddrinfo",
@@ -436,8 +434,8 @@ def test_match_device_with_dns_name_mount_az_in_option(mocker):
     az_dns_name = "us-east-1a.fs-deadbeef.efs.us-east-1.amazonaws.com"
     config = _get_mock_config()
     get_dns_name_mock = mocker.patch(
-        "mount_efs.dns_resolver.get_dns_name_and_fallback_mount_target_ip_address",
-        return_value=(az_dns_name, None),
+        "mount_efs.dns_resolver.get_dns_name",
+        return_value=az_dns_name,
     )
     getaddrinfo_mock = mocker.patch(
         "socket.getaddrinfo",
@@ -458,8 +456,8 @@ def test_match_device_with_dns_name_mount_az_in_option_not_match(mocker, capsys)
     az_dns_name = "us-east-1b.fs-deadbeef.efs.us-east-1.amazonaws.com"
     config = _get_mock_config()
     get_dns_name_mock = mocker.patch(
-        "mount_efs.dns_resolver.get_dns_name_and_fallback_mount_target_ip_address",
-        return_value=(az_dns_name, None),
+        "mount_efs.dns_resolver.get_dns_name",
+        return_value=az_dns_name,
     )
     getaddrinfo_mock = mocker.patch(
         "socket.getaddrinfo",
@@ -484,8 +482,8 @@ def test_match_device_ipv6_only_mount_target_resolves_via_fqdn(mocker):
     ipv6_addr = "2600:1f16:1090:8802:228c:6404:76f8:e3c5"
     config = _get_mock_config()
     get_dns_name_mock = mocker.patch(
-        "mount_efs.dns_resolver.get_dns_name_and_fallback_mount_target_ip_address",
-        return_value=(dns_name, None),
+        "mount_efs.dns_resolver.get_dns_name",
+        return_value=dns_name,
     )
     getaddrinfo_mock = mocker.patch(
         "socket.getaddrinfo",
@@ -512,8 +510,8 @@ def test_match_device_ipv6_only_mount_target_with_az(mocker):
     ipv6_addr = "2600:1f16:1090:8802:228c:6404:76f8:e3c5"
     config = _get_mock_config()
     get_dns_name_mock = mocker.patch(
-        "mount_efs.dns_resolver.get_dns_name_and_fallback_mount_target_ip_address",
-        return_value=(dns_name, None),
+        "mount_efs.dns_resolver.get_dns_name",
+        return_value=dns_name,
     )
     getaddrinfo_mock = mocker.patch(
         "socket.getaddrinfo",
@@ -532,3 +530,133 @@ def test_match_device_ipv6_only_mount_target_with_az(mocker):
         )
     utils.assert_called(get_dns_name_mock)
     utils.assert_called(getaddrinfo_mock)
+
+
+# --- ARN support tests ---
+
+
+def test_match_device_efs_arn():
+    config = _get_mock_config()
+    arn = "arn:aws:elasticfilesystem:us-east-1:123456789012:file-system/fs-deadbeef"
+    fs_id, path, az = dns_resolver.match_device(config, arn, {})
+    assert fs_id == "fs-deadbeef"
+    assert path == "/"
+    assert az is None
+
+
+def test_match_device_efs_arn_with_path():
+    config = _get_mock_config()
+    arn = "arn:aws:elasticfilesystem:us-east-1:123456789012:file-system/fs-deadbeef:/some/subpath"
+    fs_id, path, az = dns_resolver.match_device(config, arn, {})
+    assert fs_id == "fs-deadbeef"
+    assert path == "/some/subpath"
+    assert az is None
+
+
+def test_match_device_efs_arn_china():
+    config = _get_mock_config()
+    arn = "arn:aws-cn:elasticfilesystem:cn-north-1:123456789012:file-system/fs-deadbeef"
+    fs_id, path, az = dns_resolver.match_device(config, arn, {})
+    assert fs_id == "fs-deadbeef"
+    assert path == "/"
+    assert az is None
+
+
+def test_match_device_efs_arn_stores_on_context(setup):
+    config = _get_mock_config()
+    arn = "arn:aws:elasticfilesystem:us-west-2:123456789012:file-system/fs-deadbeef"
+    dns_resolver.match_device(config, arn, {})
+    assert setup.fs_arn == arn
+
+
+def test_match_device_fs_id_does_not_set_arn_on_context(setup):
+    config = _get_mock_config()
+    dns_resolver.match_device(config, "fs-deadbeef", {})
+    assert setup.fs_arn is None
+
+
+def test_match_device_efs_arn_region_conflict():
+    """If -o region= conflicts with ARN region, fatal_error."""
+    config = _get_mock_config()
+    arn = "arn:aws:elasticfilesystem:us-west-2:123456789012:file-system/fs-deadbeef"
+    options = {"region": "us-east-1"}
+    with pytest.raises(SystemExit):
+        dns_resolver.match_device(config, arn, options)
+
+
+def test_match_device_efs_arn_region_matches():
+    """If -o region= matches ARN region, no error."""
+    config = _get_mock_config()
+    arn = "arn:aws:elasticfilesystem:us-east-1:123456789012:file-system/fs-deadbeef"
+    options = {"region": "us-east-1"}
+    fs_id, path, az = dns_resolver.match_device(config, arn, options)
+    assert fs_id == "fs-deadbeef"
+
+
+def test_match_device_efs_arn_sets_region_in_options():
+    """If no -o region= is set, ARN region is injected into options."""
+    config = _get_mock_config()
+    arn = "arn:aws:elasticfilesystem:us-west-2:123456789012:file-system/fs-deadbeef"
+    options = {}
+    dns_resolver.match_device(config, arn, options)
+    assert options["region"] == "us-west-2"
+
+
+def test_match_device_efs_arn_rejects_az_option():
+    """The 'az' mount option (AZ name) is not supported with ARN."""
+    config = _get_mock_config()
+    arn = "arn:aws:elasticfilesystem:us-east-1:123456789012:file-system/fs-deadbeef"
+    options = {"az": "us-east-1a"}
+    with pytest.raises(SystemExit):
+        dns_resolver.match_device(config, arn, options)
+
+
+def test_match_device_efs_arn_with_colon_in_path():
+    """Paths containing colons should be handled correctly."""
+    config = _get_mock_config()
+    arn = "arn:aws:elasticfilesystem:us-east-1:123456789012:file-system/fs-deadbeef:/path/with:colon/file"
+    fs_id, path, az = dns_resolver.match_device(config, arn, {})
+    assert fs_id == "fs-deadbeef"
+    assert path == "/path/with:colon/file"
+    assert az is None
+
+
+def test_match_device_efs_arn_rejects_s3files_service():
+    """S3Files ARN should be rejected by EFS mount."""
+    config = _get_mock_config()
+    arn = "arn:aws:s3files:us-east-1:123456789012:file-system/fs-deadbeef"
+    with pytest.raises(SystemExit):
+        dns_resolver.match_device(config, arn, {})
+
+
+# --- S3 Files ARN support tests ---
+
+
+@pytest.fixture
+def s3files_context(mocker):
+    mocker.patch(
+        "mount_s3files.dns_resolver.get_target_region", return_value=DEFAULT_REGION
+    )
+    mount_context = context.MountContext()
+    mount_context.reset()
+    mount_context.fqdn_regex_pattern = mount_s3files.FQDN_REGEX_PATTERN
+    mount_context.service = efs_utils_common.constants.S3FILES_SERVICE_NAME
+    yield mount_context
+    mount_context.reset()
+
+
+def test_match_device_s3files_arn(s3files_context):
+    config = _get_mock_config()
+    arn = "arn:aws:s3files:us-east-1:123456789012:file-system/fs-deadbeef"
+    fs_id, path, az = s3files_dns_resolver.match_device(config, arn, {})
+    assert fs_id == "fs-deadbeef"
+    assert path == "/"
+    assert az is None
+
+
+def test_match_device_s3files_arn_rejects_efs_service(s3files_context):
+    """EFS ARN should be rejected by S3 Files mount."""
+    config = _get_mock_config()
+    arn = "arn:aws:elasticfilesystem:us-east-1:123456789012:file-system/fs-deadbeef"
+    with pytest.raises(SystemExit):
+        s3files_dns_resolver.match_device(config, arn, {})

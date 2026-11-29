@@ -33,6 +33,8 @@ class MountContext:
             self.fqdn_regex_pattern = None
             self.mount_type = None
             self.config_file_path = None
+            self.fs_arn = None
+            self.network_origin_inferred = None
             self._initialized = True
 
     # For testing
@@ -47,4 +49,6 @@ class MountContext:
         self.fqdn_regex_pattern = None
         self.mount_type = None
         self.config_file_path = None
+        self.fs_arn = None
+        self.network_origin_inferred = None
         # _initialized should stay True since we're just resetting values

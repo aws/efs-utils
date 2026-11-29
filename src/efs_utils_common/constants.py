@@ -11,7 +11,7 @@ import os
 import pwd
 import re
 
-VERSION = "3.4.0"
+VERSION = "4.0.0"
 
 AMAZON_LINUX_2_RELEASE_ID = "Amazon Linux release 2 (Karoo)"
 AMAZON_LINUX_2_PRETTY_NAME = "Amazon Linux 2"
@@ -50,6 +50,34 @@ DEFAULT_URL_REQUEST_TIMEOUT_SEC = 1
 FALLBACK_TO_MOUNT_TARGET_IP_ADDRESS_ITEM = (
     "fall_back_to_mount_target_ip_address_enabled"
 )
+CONNECTION_MODE_ITEM = "connection_mode"
+CONNECTION_MODE_AUTO = "auto"
+CONNECTION_MODE_MOUNT_TARGET = "mount_target"
+# Also the endpoint_mode value passed to efs-proxy.
+CONNECTION_MODE_ENDPOINT = "endpoint"
+# Also accepted for connection_mode, and read as CONNECTION_MODE_ENDPOINT.
+CONNECTION_MODE_ENDPOINTS = "endpoints"
+CONNECTION_MODES = [
+    CONNECTION_MODE_AUTO,
+    CONNECTION_MODE_MOUNT_TARGET,
+    CONNECTION_MODE_ENDPOINT,
+]
+ENDPOINT_IP_ADDRESS_FAMILY_ITEM = "endpoint_ip_address_family"
+ENDPOINT_IP_ADDRESS_FAMILY_AUTO = "auto"
+ENDPOINT_IP_ADDRESS_FAMILY_IPV4 = "ipv4"
+ENDPOINT_IP_ADDRESS_FAMILY_IPV6 = "ipv6"
+ENDPOINT_IP_ADDRESS_FAMILIES = [
+    ENDPOINT_IP_ADDRESS_FAMILY_AUTO,
+    ENDPOINT_IP_ADDRESS_FAMILY_IPV4,
+    ENDPOINT_IP_ADDRESS_FAMILY_IPV6,
+]
+NETWORK_ORIGIN_AWS = "AWS_NETWORK"
+NETWORK_ORIGIN_EXTERNAL = "EXTERNAL_NETWORK"
+ENDPOINTS_OUTSIDE_REGION_ERROR = (
+    "Mounting via endpoint from outside of the AWS region of your file system is "
+    "unsupported due to performance reasons."
+)
+NETWORK_ORIGIN_ITEM = "network_origin"
 RETRYABLE_ERRORS = ["reset by peer"]
 OPTIMIZE_READAHEAD_ITEM = "optimize_readahead"
 
@@ -185,6 +213,8 @@ NON_NFS_OPTIONS = [
     NFS_MOUNT_OPTION,
     "nodirects3read",
     "nos3readcache",
+    "endpoint_mode",
+    "client_az",
 ]
 
 UNSUPPORTED_OPTIONS = ["capath"]
@@ -229,8 +259,6 @@ ECS_URI_ENV = "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"
 WEB_IDENTITY_ROLE_ARN_ENV = "AWS_ROLE_ARN"
 WEB_IDENTITY_TOKEN_FILE_ENV = "AWS_WEB_IDENTITY_TOKEN_FILE"
 
-ECS_FARGATE_TASK_METADATA_ENDPOINT_ENV = "ECS_CONTAINER_METADATA_URI_V4"
-ECS_FARGATE_TASK_METADATA_ENDPOINT_URL_EXTENSION = "/task"
 ECS_FARGATE_CLIENT_IDENTIFIER = "ecs.fargate"
 
 AWS_CONTAINER_CREDS_FULL_URI_ENV = "AWS_CONTAINER_CREDENTIALS_FULL_URI"
@@ -243,6 +271,14 @@ PROXY_MODE_STUNNEL = "stunnel"
 
 AP_REGEX_PATTERN = re.compile("^fsap-[0-9a-f]{17}$")
 FS_ID_REGEX_PATTERN = re.compile("^(?P<fs_id>fs-[0-9a-f]+)$")
+FS_ARN_DEVICE_REGEX_TEMPLATE = (
+    r"^(?P<arn>arn:(?P<partition>aws[-a-z]*):"
+    r"(?P<service>%s):"
+    r"(?P<region>[a-z0-9-]+):"
+    r"(?P<account>\d{12}):"
+    r"file-system/(?P<fs_id>fs-[0-9a-f]+))"
+    r"(?::(?P<path>.*))?$"
+)
 
 # accessKeyId and sessionToken must match the STS credential grammar exactly:
 # one line, no whitespace or control characters. \A...\Z (not ^...$) also
@@ -275,3 +311,10 @@ CONFIG_CONTROL_CHAR_PATTERN = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 EFS_SERVICE_NAME = "elasticfilesystem"
 S3FILES_SERVICE_NAME = "s3files"
+
+# Environment variables that point the EFS / S3 Files API at another endpoint, for testing.
+SERVICE_API_ENDPOINT_URL_ENV = {
+    EFS_SERVICE_NAME: "AWS_ENDPOINT_URL_EFS",
+    S3FILES_SERVICE_NAME: "AWS_ENDPOINT_URL_S3FILES",
+}
+FS_ARN_PREFIX = "arn:aws"

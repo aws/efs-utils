@@ -10,6 +10,7 @@ import pytest
 
 import efs_utils_common.context as context
 import efs_utils_common.mount_options as mount_options
+import mount_efs
 
 
 @pytest.fixture(autouse=True)
@@ -31,6 +32,19 @@ def test_azid_option_unsupported(capsys):
     out, err = capsys.readouterr()
     assert "Unsupported mount options detected" in err
     assert "azid" in err
+
+
+def test_efs_allows_azid_option(capsys):
+    """azid selects the availability zone for an endpoint mount."""
+    mount_context = context.MountContext()
+    mount_context.unsupported_options = (
+        mount_efs.MOUNT_TYPE_SPECIFIC_UNSUPPORTED_OPTIONS
+    )
+
+    mount_options.check_unsupported_options({"tls": None, "azid": "use1-az1"})
+
+    out, err = capsys.readouterr()
+    assert not err
 
 
 def test_no_efs_unsupported_options(capsys):

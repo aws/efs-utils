@@ -9,7 +9,7 @@
 
 import logging
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 
 try:
     from configparser import ConfigParser, NoOptionError, NoSectionError
@@ -61,7 +61,7 @@ from efs_utils_common.metadata import (
     url_request_helper,
 )
 
-# Format of the "Expiration" field in IMDS / ECS / STS credential responses.
+# Format of the credential "Expiration" (IMDS / ECS responses; STS epochs are normalized to it).
 CREDENTIALS_EXPIRATION_DATETIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 
@@ -79,6 +79,27 @@ def is_valid_credentials_expiration(expiration):
         return True
     except (ValueError, TypeError):
         return False
+
+
+def normalize_sts_credentials_expiration(expiration):
+    """Return an STS "Expiration" as ISO-8601, or None if it cannot be converted.
+
+    STS JSON responses encode timestamps as epoch seconds (e.g. 1794443502.0), not ISO-8601.
+    """
+    if isinstance(expiration, bool) or not isinstance(expiration, (int, float)):
+        return expiration
+    try:
+        return datetime.fromtimestamp(expiration, timezone.utc).strftime(
+            CREDENTIALS_EXPIRATION_DATETIME_FORMAT
+        )
+    except (OverflowError, OSError, ValueError) as e:
+        logging.warning(
+            'Could not convert STS credential expiration "%s" to ISO-8601 (%s); certificate '
+            "refresh will fall back to the fixed interval",
+            expiration,
+            e,
+        )
+        return None
 
 
 def get_aws_security_credentials(
@@ -276,7 +297,9 @@ def get_aws_security_credentials_from_webidentity(
                 "AccessKeyId": creds["AccessKeyId"],
                 "SecretAccessKey": creds["SecretAccessKey"],
                 "Token": creds["SessionToken"],
-                "Expiration": creds.get("Expiration"),
+                "Expiration": normalize_sts_credentials_expiration(
+                    creds.get("Expiration")
+                ),
             }, "webidentity:" + ",".join([role_arn, token_file])
 
     # Fail if credentials cannot be fetched from the given aws_creds_uri

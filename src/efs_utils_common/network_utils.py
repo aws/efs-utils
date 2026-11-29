@@ -177,11 +177,14 @@ def get_ipv6_addresses(hostname):
 
 
 def dns_name_can_be_resolved(dns_name):
+    """
+    Returns (resolved, dns_error).
+    dns_error is the socket.gaierror errno on failure, None on success."""
     try:
         # Try resolution as-is first
         addr_info = socket.getaddrinfo(dns_name, None, socket.AF_UNSPEC)
-        return len(addr_info) > 0
-    except socket.gaierror:
+        return len(addr_info) > 0, None
+    except socket.gaierror as error:
         # If resolution fails and hostname is not already FQDN, retry with trailing
         # dot to force absolute resolution and bypass VPC search domain suffixing
         # (e.g. .compute.internal) which can cause transient NXDOMAIN failures.
@@ -189,10 +192,10 @@ def dns_name_can_be_resolved(dns_name):
             try:
                 fqdn = dns_name + "."
                 addr_info = socket.getaddrinfo(fqdn, None, socket.AF_UNSPEC)
-                return len(addr_info) > 0
-            except socket.gaierror:
-                return False
-        return False
+                return len(addr_info) > 0, None
+            except socket.gaierror as retry_error:
+                return False, retry_error.errno
+        return False, error.errno
 
 
 def mount_target_ip_address_can_be_resolved(

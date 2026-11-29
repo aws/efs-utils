@@ -196,6 +196,8 @@ def _get_expected_efs_config_tls(
     disable_libwrap=True,
     fallback_ip_address=None,
     efs_proxy_enabled=True,
+    state_file_dir=None,
+    mountpoint=MOUNT_POINT,
 ):
     expected_efs_config = dict(efs_utils_common.metadata.STUNNEL_EFS_CONFIG)
     expected_efs_config["accept"] = expected_efs_config["accept"] % port
@@ -215,6 +217,11 @@ def _get_expected_efs_config_tls(
         expected_efs_config["fs_id"] = fs_id
         expected_efs_config["region"] = DEFAULT_REGION
         expected_efs_config["efs_utils_version"] = VERSION
+        if state_file_dir is not None:
+            mount_filename = proxy.get_mount_specific_filename(fs_id, mountpoint, port)
+            expected_efs_config["mount_session_cache_path"] = os.path.join(
+                state_file_dir, mount_filename + "+", "mount_session_cache.json"
+            )
 
     if check_cert_hostname or efs_proxy_enabled:
         expected_efs_config["checkHost"] = dns_name[dns_name.index(fs_id) :]
@@ -237,6 +244,8 @@ def _get_expected_efs_config_non_tls(
     dns_name=DNS_NAME,
     fallback_ip_address=None,
     efs_proxy_enabled=True,
+    state_file_dir=None,
+    mountpoint=MOUNT_POINT,
 ):
     expected_efs_config = dict(efs_utils_common.metadata.STUNNEL_EFS_CONFIG)
     expected_efs_config["accept"] = expected_efs_config["accept"] % port
@@ -255,6 +264,11 @@ def _get_expected_efs_config_non_tls(
         expected_efs_config["fs_id"] = fs_id
         expected_efs_config["region"] = DEFAULT_REGION
         expected_efs_config["efs_utils_version"] = VERSION
+        if state_file_dir is not None:
+            mount_filename = proxy.get_mount_specific_filename(fs_id, mountpoint, port)
+            expected_efs_config["mount_session_cache_path"] = os.path.join(
+                state_file_dir, mount_filename + "+", "mount_session_cache.json"
+            )
 
     return expected_efs_config
 
@@ -331,7 +345,8 @@ def _test_check_cert_validity(
         config_file,
         _get_expected_global_config(FS_ID, MOUNT_POINT, PORT, state_file_dir),
         _get_expected_efs_config_tls(
-            check_cert_validity=expected_check_cert_validity_config_value
+            check_cert_validity=expected_check_cert_validity_config_value,
+            state_file_dir=state_file_dir,
         ),
     )
 
@@ -358,8 +373,265 @@ def test_write_stunnel_config_file(mocker, tmpdir):
     _validate_config(
         config_file,
         _get_expected_global_config(FS_ID, MOUNT_POINT, PORT, state_file_dir),
-        _get_expected_efs_config_tls(),
+        _get_expected_efs_config_tls(state_file_dir=state_file_dir),
     )
+
+
+def _read_efs_config(stunnel_config_file):
+    actual_efs_config = {}
+    in_efs_section = False
+    with open(stunnel_config_file) as f:
+        for line in f:
+            line = line.strip()
+            if line == "[efs]":
+                in_efs_section = True
+                continue
+            if in_efs_section and "=" in line:
+                key, val = line.split("=", 1)
+                actual_efs_config[key.strip()] = val.strip()
+    return actual_efs_config
+
+
+@pytest.mark.parametrize(
+    "service_name",
+    [
+        constants.EFS_SERVICE_NAME,
+        constants.S3FILES_SERVICE_NAME,
+    ],
+)
+def test_write_stunnel_config_file_writes_service_type(mocker, tmpdir, service_name):
+    # service_type lets efs-proxy distinguish EFS vs S3 Files.
+    context.MountContext().service = service_name
+    mocker.patch("efs_utils_common.proxy.add_tunnel_ca_options")
+    state_file_dir = str(tmpdir)
+
+    config_file = proxy.write_stunnel_config_file(
+        _get_config(mocker),
+        state_file_dir,
+        FS_ID,
+        MOUNT_POINT,
+        PORT,
+        DNS_NAME,
+        VERIFY_LEVEL,
+        OCSP_ENABLED,
+        _get_mount_options_tls(),
+        DEFAULT_REGION,
+        efs_proxy_enabled=True,
+    )
+
+    assert _read_efs_config(config_file).get("service_type") == service_name
+
+
+def _write_config_for_network_origin(
+    mocker, tmpdir, inferred=None, config_override=None
+):
+    mocker.patch("efs_utils_common.proxy.add_tunnel_ca_options")
+    context.MountContext().network_origin_inferred = inferred
+
+    config = _get_config(mocker)
+    if config_override is not None:
+        config.set(
+            efs_utils_common.constants.CONFIG_SECTION,
+            efs_utils_common.constants.NETWORK_ORIGIN_ITEM,
+            config_override,
+        )
+
+    return proxy.write_stunnel_config_file(
+        config,
+        str(tmpdir),
+        FS_ID,
+        MOUNT_POINT,
+        PORT,
+        DNS_NAME,
+        VERIFY_LEVEL,
+        OCSP_ENABLED,
+        _get_mount_options_tls(),
+        DEFAULT_REGION,
+        efs_proxy_enabled=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "inferred, config_override, expected",
+    [
+        # The resolver decides the network origin; it is forwarded to efs-proxy.
+        ("EXTERNAL_NETWORK", None, "EXTERNAL_NETWORK"),
+        # An unknown resolver value (with injection attempt) is not written.
+        ("AWS_NETWORK\nexec = /bin/sh", None, None),
+        # A valid config item overrides the resolver value.
+        ("AWS_NETWORK", "EXTERNAL_NETWORK", "EXTERNAL_NETWORK"),
+        # With no resolver value, a valid config override still reaches efs-proxy.
+        (None, "AWS_NETWORK", "AWS_NETWORK"),
+        # An unknown config override is ignored; the resolver value is used.
+        ("AWS_NETWORK", "BOGUS_NETWORK", "AWS_NETWORK"),
+        # An unknown config override with no resolver value writes nothing.
+        (None, "AWS_NETWORK\nexec = /bin/sh", None),
+        # Default to sending nothing to proxy when efs-utils can not identify a network origin
+        (None, None, None),
+    ],
+)
+def test_write_stunnel_config_file_network_origin(
+    mocker, tmpdir, inferred, config_override, expected
+):
+    config_file = _write_config_for_network_origin(
+        mocker,
+        tmpdir,
+        inferred=inferred,
+        config_override=config_override,
+    )
+
+    assert _read_efs_config(config_file).get("network_origin") == expected
+
+
+def test_write_stunnel_config_file_ignores_network_origin_mount_option(mocker, tmpdir):
+    # A caller-supplied mount option must never reach efs-proxy: the origin is
+    # derived only from the resolver and the config item, not mount options.
+    mocker.patch("efs_utils_common.proxy.add_tunnel_ca_options")
+    options = _get_mount_options_tls()
+    options["network_origin"] = "AWS_NETWORK"
+
+    config_file = proxy.write_stunnel_config_file(
+        _get_config(mocker),
+        str(tmpdir),
+        FS_ID,
+        MOUNT_POINT,
+        PORT,
+        DNS_NAME,
+        VERIFY_LEVEL,
+        OCSP_ENABLED,
+        options,
+        DEFAULT_REGION,
+        efs_proxy_enabled=True,
+    )
+
+    assert "network_origin" not in _read_efs_config(config_file)
+
+
+def _write_config_for_endpoint_ip_address_family(
+    mocker, tmpdir, endpoint_mode, family=None
+):
+    mocker.patch("efs_utils_common.proxy.add_tunnel_ca_options")
+    config = _get_config(mocker)
+    if family is not None:
+        config.set(
+            efs_utils_common.constants.CONFIG_SECTION,
+            efs_utils_common.constants.ENDPOINT_IP_ADDRESS_FAMILY_ITEM,
+            family,
+        )
+    options = _get_mount_options_tls()
+    if endpoint_mode is not None:
+        options["endpoint_mode"] = endpoint_mode
+
+    return proxy.write_stunnel_config_file(
+        config,
+        str(tmpdir),
+        FS_ID,
+        MOUNT_POINT,
+        PORT,
+        DNS_NAME,
+        VERIFY_LEVEL,
+        OCSP_ENABLED,
+        options,
+        DEFAULT_REGION,
+        efs_proxy_enabled=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "family, expected",
+    [
+        (None, "auto"),
+        ("ipv4", "ipv4"),
+        ("ipv6", "ipv6"),
+    ],
+)
+def test_write_stunnel_config_file_endpoint_ip_address_family_for_endpoint(
+    mocker, tmpdir, family, expected
+):
+    config_file = _write_config_for_endpoint_ip_address_family(
+        mocker, tmpdir, "endpoint", family
+    )
+
+    assert _read_efs_config(config_file).get("endpoint_ip_address_family") == expected
+
+
+def test_write_stunnel_config_file_omits_endpoint_ip_address_family_for_mount_targets(
+    mocker, tmpdir
+):
+    config_file = _write_config_for_endpoint_ip_address_family(
+        mocker, tmpdir, None, "ipv4"
+    )
+
+    assert "endpoint_ip_address_family" not in _read_efs_config(config_file)
+
+
+def test_write_stunnel_config_file_rejects_unknown_endpoint_ip_address_family(
+    mocker, tmpdir, capsys
+):
+    with pytest.raises(SystemExit):
+        _write_config_for_endpoint_ip_address_family(mocker, tmpdir, "endpoint", "ipv5")
+
+    out, err = capsys.readouterr()
+    assert "endpoint_ip_address_family" in err
+
+
+@pytest.mark.parametrize(
+    "service, env_name",
+    [
+        (efs_utils_common.constants.EFS_SERVICE_NAME, "AWS_ENDPOINT_URL_EFS"),
+        (efs_utils_common.constants.S3FILES_SERVICE_NAME, "AWS_ENDPOINT_URL_S3FILES"),
+    ],
+)
+def test_write_stunnel_config_file_writes_service_api_endpoint_url_from_env(
+    mocker, tmpdir, monkeypatch, service, env_name
+):
+    context.MountContext().service = service
+    monkeypatch.setenv(env_name, "https://api.test.example.com")
+
+    config_file = _write_config_for_endpoint_ip_address_family(
+        mocker, tmpdir, "endpoint"
+    )
+
+    assert (
+        _read_efs_config(config_file).get("service_api_endpoint_url")
+        == "https://api.test.example.com"
+    )
+
+
+def test_write_stunnel_config_file_omits_service_api_endpoint_url_without_override(
+    mocker, tmpdir, monkeypatch
+):
+    context.MountContext().service = efs_utils_common.constants.EFS_SERVICE_NAME
+    monkeypatch.delenv("AWS_ENDPOINT_URL_EFS", raising=False)
+
+    config_file = _write_config_for_endpoint_ip_address_family(
+        mocker, tmpdir, "endpoint"
+    )
+
+    assert "service_api_endpoint_url" not in _read_efs_config(config_file)
+
+
+def test_write_stunnel_config_file_omits_service_type_when_unset(mocker, tmpdir):
+    # When the service is unset, no service_type is written.
+    context.MountContext().service = None
+    mocker.patch("efs_utils_common.proxy.add_tunnel_ca_options")
+    state_file_dir = str(tmpdir)
+
+    config_file = proxy.write_stunnel_config_file(
+        _get_config(mocker),
+        state_file_dir,
+        FS_ID,
+        MOUNT_POINT,
+        PORT,
+        DNS_NAME,
+        VERIFY_LEVEL,
+        OCSP_ENABLED,
+        _get_mount_options_tls(),
+        DEFAULT_REGION,
+        efs_proxy_enabled=True,
+    )
+
+    assert "service_type" not in _read_efs_config(config_file)
 
 
 def test_write_stunnel_config_file_with_az_as_dns_name(mocker, tmpdir):
@@ -384,7 +656,9 @@ def test_write_stunnel_config_file_with_az_as_dns_name(mocker, tmpdir):
     _validate_config(
         config_file,
         _get_expected_global_config(FS_ID, MOUNT_POINT, PORT, state_file_dir),
-        _get_expected_efs_config_tls(dns_name=DNS_NAME_WITH_AZ),
+        _get_expected_efs_config_tls(
+            dns_name=DNS_NAME_WITH_AZ, state_file_dir=state_file_dir
+        ),
     )
 
 
@@ -418,7 +692,9 @@ def _test_enable_disable_libwrap(
     _validate_config(
         config_file,
         _get_expected_global_config(FS_ID, MOUNT_POINT, PORT, state_file_dir),
-        _get_expected_efs_config_tls(disable_libwrap=libwrap_supported),
+        _get_expected_efs_config_tls(
+            disable_libwrap=libwrap_supported, state_file_dir=state_file_dir
+        ),
     )
 
 
@@ -452,7 +728,9 @@ def test_write_stunnel_config_with_debug(mocker, tmpdir):
     )
 
     _validate_config(
-        config_file, expected_global_config, _get_expected_efs_config_tls()
+        config_file,
+        expected_global_config,
+        _get_expected_efs_config_tls(state_file_dir=state_file_dir),
     )
 
 
@@ -483,7 +761,9 @@ def test_write_stunnel_config_with_debug_and_logs_file(mocker, tmpdir):
     expected_global_config["output"] = PROXY_LOGS_FILE
 
     _validate_config(
-        config_file, expected_global_config, _get_expected_efs_config_tls()
+        config_file,
+        expected_global_config,
+        _get_expected_efs_config_tls(state_file_dir=state_file_dir),
     )
 
 
@@ -519,7 +799,9 @@ def test_write_stunnel_config_s3files_mount_type_always_configures_logs_output(
     )
 
     _validate_config(
-        config_file, expected_global_config, _get_expected_efs_config_tls()
+        config_file,
+        expected_global_config,
+        _get_expected_efs_config_tls(state_file_dir=state_file_dir),
     )
 
 
@@ -552,6 +834,7 @@ def test_write_stunnel_config_efs_proxy_check_cert_hostname_tls(mocker, tmpdir):
         _get_expected_global_config(FS_ID, MOUNT_POINT, PORT, state_file_dir),
         _get_expected_efs_config_tls(
             efs_proxy_enabled=True,
+            state_file_dir=state_file_dir,
         ),
     )
 
@@ -735,7 +1018,9 @@ def test_write_stunnel_config_with_verify_level(mocker, tmpdir):
     _validate_config(
         config_file,
         _get_expected_global_config(FS_ID, MOUNT_POINT, PORT, state_file_dir),
-        _get_expected_efs_config_tls(check_cert_validity=False, verify=verify),
+        _get_expected_efs_config_tls(
+            check_cert_validity=False, verify=verify, state_file_dir=state_file_dir
+        ),
     )
 
 
@@ -770,7 +1055,9 @@ def test_write_stunnel_config_with_fall_back_ip_address(mocker, tmpdir):
     _validate_config(
         config_file,
         _get_expected_global_config(FS_ID, MOUNT_POINT, PORT, state_file_dir),
-        _get_expected_efs_config_tls(fallback_ip_address=FALLBACK_IP_ADDRESS),
+        _get_expected_efs_config_tls(
+            fallback_ip_address=FALLBACK_IP_ADDRESS, state_file_dir=state_file_dir
+        ),
     )
 
 
@@ -863,7 +1150,7 @@ def test_write_stunnel_config_fips_enabled(mocker, tmpdir):
     _validate_config(
         config_file,
         expected_global_config,
-        _get_expected_efs_config_tls(),
+        _get_expected_efs_config_tls(state_file_dir=state_file_dir),
     )
 
 
@@ -893,7 +1180,7 @@ def test_non_tls_mount_with_proxy(mocker, tmpdir):
     _validate_config(
         config_file,
         expected_global_config,
-        _get_expected_efs_config_non_tls(),
+        _get_expected_efs_config_non_tls(state_file_dir=state_file_dir),
     )
 
 
@@ -991,7 +1278,7 @@ def test_write_stunnel_config_with_readbypass_configs(mocker, tmpdir):
         efs_proxy_enabled=True,
     )
 
-    expected_config = _get_expected_efs_config_tls()
+    expected_config = _get_expected_efs_config_tls(state_file_dir=state_file_dir)
     expected_config["read_bypass_denylist_size"] = "100"
     expected_config["read_bypass_denylist_ttl_seconds"] = "300"
     expected_config["s3_read_chunk_size_bytes"] = "1048576"
@@ -1037,7 +1324,7 @@ def test_write_stunnel_config_with_readbypass_and_rolearn(mocker, tmpdir):
         efs_proxy_enabled=True,
     )
 
-    expected_config = _get_expected_efs_config_tls()
+    expected_config = _get_expected_efs_config_tls(state_file_dir=state_file_dir)
     expected_config["readahead_cache_max_memory_size_mb"] = "50"
     expected_config["role_arn"] = "arn:aws:iam::123456789012:role/MyRole"
     expected_config["proxy_logging_level"] = "INFO"
@@ -1081,7 +1368,7 @@ def test_write_stunnel_config_with_nodirects3read_option(mocker, tmpdir):
         efs_proxy_enabled=True,
     )
 
-    expected_config = _get_expected_efs_config_tls()
+    expected_config = _get_expected_efs_config_tls(state_file_dir=state_file_dir)
     # readbypass configs should NOT be present when nodirects3read option is set
     assert "read_bypass_denylist_size" not in expected_config
     expected_config["proxy_logging_level"] = "INFO"
@@ -1130,7 +1417,7 @@ def test_write_stunnel_config_with_nos3readcache_option(mocker, tmpdir):
         efs_proxy_enabled=True,
     )
 
-    expected_config = _get_expected_efs_config_tls()
+    expected_config = _get_expected_efs_config_tls(state_file_dir=state_file_dir)
     # readbypass configs should still be present (unlike nodirects3read)
     expected_config["read_bypass_denylist_size"] = "100"
     # nos3readcache should force readahead_cache_enabled to "no" despite config saying "true"
@@ -1177,7 +1464,7 @@ def test_write_stunnel_config_with_nos3readcache_and_nodirects3read(mocker, tmpd
         efs_proxy_enabled=True,
     )
 
-    expected_config = _get_expected_efs_config_tls()
+    expected_config = _get_expected_efs_config_tls(state_file_dir=state_file_dir)
     # nodirects3read skips readbypass config entirely, but nos3readcache still forces cache off
     expected_config["readahead_cache_enabled"] = "no"
     expected_config["proxy_logging_level"] = "INFO"
@@ -1220,7 +1507,7 @@ def test_write_stunnel_config_with_telemetry_configs(mocker, tmpdir):
         efs_proxy_enabled=True,
     )
 
-    expected_config = _get_expected_efs_config_tls(FS_ID)
+    expected_config = _get_expected_efs_config_tls(FS_ID, state_file_dir=state_file_dir)
     expected_config["cloud_watch_metrics"] = "True"
     expected_config["cloud_watch_logs"] = "True"
     expected_config["log_group_name"] = "/aws/efs/custom"
@@ -1267,7 +1554,7 @@ def test_write_stunnel_config_with_proxy_logging_configs(mocker, tmpdir):
         efs_proxy_enabled=True,
     )
 
-    expected_config = _get_expected_efs_config_tls()
+    expected_config = _get_expected_efs_config_tls(state_file_dir=state_file_dir)
     expected_config["proxy_logging_level"] = "DEBUG"
     expected_config["proxy_logging_max_bytes"] = "2097152"
     expected_config["proxy_logging_file_count"] = "5"
@@ -1302,7 +1589,7 @@ def test_write_stunnel_config_without_proxy_section_omits_logging_configs(
         efs_proxy_enabled=True,
     )
 
-    expected_config = _get_expected_efs_config_tls()
+    expected_config = _get_expected_efs_config_tls(state_file_dir=state_file_dir)
 
     _validate_config(
         config_file,

@@ -17,3 +17,16 @@ class FallbackException(Exception):
     def __init__(self, message):
         self.message = message
         super().__init__(self.message)
+
+
+class MountTargetUnreachableException(FallbackException):
+    """Raised when the fallback lookup finds a mount target IP address that cannot be connected to
+
+    Attributes:
+        ip_address -- the mount target ip address that could not be connected to
+        message -- explanation of the error
+    """
+
+    def __init__(self, ip_address, message):
+        self.ip_address = ip_address
+        super().__init__(message)

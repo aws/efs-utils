@@ -7,7 +7,6 @@ use crate::rpc::rpc_envelope::Envelope;
 use crate::rpc::rpc_envelope::EnvelopeHeader;
 use crate::rpc::rpc_envelope::RpcMessageType;
 use crate::{error::RpcError, rpc::rpc_envelope::RpcMessageParams};
-// RPC encoder for creating RPC call and reply messages
 
 // RPC header program number field offset (in bytes)
 // RFC5531 RPC Call header: [record_marker(4)] - [xid(4)] [msg_type(4)] [rpcvers(4)] [program(4)] [version(4)]
@@ -15,6 +14,7 @@ pub const RPC_PROGRAM_OFFSET: usize = 16;
 pub const RPC_PROGRAM_VERSION_OFFSET: usize = 20;
 pub const RPC_FIELD_SIZE: usize = 4;
 
+/// RPC encoder for creating RPC call and reply messages
 pub struct RpcEncoder;
 
 impl RpcEncoder {

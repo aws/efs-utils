@@ -41,7 +41,7 @@
 %{?!include_vendor_tarball:%define include_vendor_tarball true}
 
 Name      : amazon-efs-utils
-Version   : 3.4.0
+Version   : 4.0.0
 Release   : 1%{platform}
 Summary   : This package provides utilities for simplifying the use of EFS file systems
 
@@ -224,6 +224,12 @@ fi
 %clean
 
 %changelog
+* Wed Nov 18 2026 Arron Norwell <norwella@amazon.com> - 4.0.0
+- Add endpoint mounts: mount EFS and S3 Files without a mount target, with the tls and iam mount options
+- Add connection_mode to pick mount targets, endpoints, or auto (mount target first, then endpoint), and endpoint_ip_address_family to pick IPv4 or IPv6 for endpoint mounts
+- Make efs-proxy reconnects more resilient, with backoff, jitter and dead-peer detection
+- Fix web identity credential expiry parsing and the macOS FIPS library lookup
+
 * Tue Nov 10 2026 Zachary Maguire <maguirza@amazon.com> - 3.4.0
 - Reject connections to the efs-proxy loopback port from any peer other than the local kernel NFS client
 - Add kernel_nfs_client_teardown_max_wait_sec, which keeps an unmounted mount's tunnel while the kernel NFS client is torn down (off by default)

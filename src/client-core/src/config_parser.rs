@@ -32,6 +32,21 @@ const DEFAULT_CLOUD_WATCH_LOGS_RETENTION_DAYS: fn() -> usize = || 14;
 const DEFAULT_PROXY_LOGGING_MAX_BYTES: fn() -> usize = || 1048576;
 const DEFAULT_PROXY_LOGGING_FILE_COUNT: fn() -> usize = || 10;
 
+/// `endpoint_mode` value set by efs-utils when the mount connects through an endpoint
+/// rather than Mount Targets.
+pub const ENDPOINT_MODE: &str = "endpoint";
+
+/// `endpoint_mode` value written by efs-utils before the endpoint rename, and still
+/// written by some clients. Read as [`ENDPOINT_MODE`], so an efs-proxy restarted from
+/// such a config keeps its mount on the endpoint.
+const LEGACY_ENDPOINT_MODE: &str = "internet_access";
+
+/// `service_type` values set by efs-utils, naming the AWS service the mount
+/// targets. Older efs-utils versions leave `service_type` unset, which is
+/// treated as EFS.
+pub const EFS_SERVICE_TYPE: &str = "elasticfilesystem";
+pub const S3FILES_SERVICE_TYPE: &str = "s3files";
+
 fn deserialize_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -103,6 +118,9 @@ impl FromStr for ProxyConfig {
             .map(|mut config: ProxyConfig| {
                 config.nested_config.read_bypass_config.enabled =
                     config.nested_config.read_bypass_config.requested;
+                if config.nested_config.endpoint_mode == LEGACY_ENDPOINT_MODE {
+                    config.nested_config.endpoint_mode = ENDPOINT_MODE.to_string();
+                }
                 config
             })
     }
@@ -112,7 +130,32 @@ impl ProxyConfig {
     pub fn from_path(config_path: &Path) -> Result<Self, Box<dyn Error>> {
         let config_string = std::fs::read_to_string(config_path)?;
         let config = ProxyConfig::from_str(&config_string)?;
+        config.validate()?;
         Ok(config)
+    }
+
+    fn validate(&self) -> Result<(), Box<dyn Error>> {
+        if !cfg!(feature = "endpoint") && self.nested_config.endpoint_mode == ENDPOINT_MODE {
+            return Err(format!(
+                "endpoint_mode = {ENDPOINT_MODE} is not supported: this efs-proxy is \
+                 built without the endpoint feature"
+            )
+            .into());
+        }
+        if !self.nested_config.fs_arn.is_empty()
+            && !self.nested_config.fs_id.is_empty()
+            && !self
+                .nested_config
+                .fs_arn
+                .ends_with(&self.nested_config.fs_id)
+        {
+            return Err(format!(
+                "fs_arn '{}' does not match fs_id '{}'",
+                self.nested_config.fs_arn, self.nested_config.fs_id
+            )
+            .into());
+        }
+        Ok(())
     }
 }
 
@@ -146,6 +189,52 @@ pub struct EfsConfig {
     /// File-system id, to be used for client-side telemetry purposes
     #[serde(alias = "fs_id", default)]
     pub fs_id: String,
+
+    /// File-system ARN for cross-account mounts. When present, this is sent as FileSystemId
+    /// in CreateMountSession instead of the plain fs_id.
+    #[serde(alias = "fs_arn", default)]
+    pub fs_arn: String,
+
+    /// Endpoint type: empty for a mount target, `endpoint` when the mount connects
+    /// through an endpoint
+    #[serde(alias = "endpoint_mode", default)]
+    pub endpoint_mode: String,
+
+    /// The AWS service this mount targets: "elasticfilesystem" (EFS) or "s3files"
+    /// (S3 Files). Used to shape the CreateMountSession request.
+    #[serde(alias = "service_type", default)]
+    pub service_type: String,
+
+    /// Client availability zone ID (e.g. "use1-az1" or "") for CreateMountSession
+    #[serde(alias = "client_az", default)]
+    pub client_az: String,
+
+    /// Whether the client is inside AWS ("AWS_NETWORK") or outside it
+    /// ("EXTERNAL_NETWORK"), as determined by efs-utils. Empty when efs-utils
+    /// sends no value, in which case CreateMountSession decides.
+    #[serde(alias = "network_origin", default)]
+    pub network_origin: String,
+
+    /// Address families allowed for endpoint connections to the file system:
+    /// "ipv4", "ipv6", or "auto"/empty for both. Set by efs-utils from its
+    /// `endpoint_ip_address_family` setting. Configs written before the endpoint
+    /// rename name it `internet_access_ip_address_family`.
+    #[serde(
+        alias = "endpoint_ip_address_family",
+        alias = "internet_access_ip_address_family",
+        default
+    )]
+    pub endpoint_ip_address_family: String,
+
+    /// Endpoint URL for the `service_type` API, for testing. Set by efs-utils from
+    /// AWS_ENDPOINT_URL_EFS or AWS_ENDPOINT_URL_S3FILES; empty builds it from the region.
+    #[serde(alias = "service_api_endpoint_url", default)]
+    pub service_api_endpoint_url: String,
+
+    /// File path for persisting the cached CreateMountSession response across restarts.
+    /// Provided by efs-utils when using an endpoint.
+    #[serde(alias = "mount_session_cache_path", default)]
+    pub mount_session_cache_path: String,
 
     /// This is used to set a deadline for initializing this local proxy, and should be equal to
     /// the "retry_nfs_mount_command_timeout_sec" value in the `src/mount_efs/__init__.py`. That
@@ -526,6 +615,7 @@ delay = yes
 verify = 2
 CAfile = /etc/amazon/efs/efs-utils.crt
 fs_id = fs-12341234
+fs_arn = arn:aws:elasticfilesystem:us-east-1:123456789012:file-system/fs-12341234
 cert = /var/run/efs/fs-12341234.home.ec2-user.efs.21036+/certificate.pem
 key = /etc/amazon/efs/privateKey.pem
 checkHost = fs-12341234.efs.us-east-1.amazonaws.com
@@ -555,6 +645,15 @@ checkHost = fs-12341234.efs.us-east-1.amazonaws.com
                 ),
                 proxy_init_timeout_sec: DEFAULT_PROXY_INIT_TIMEOUT_SEC(),
                 fs_id: "fs-12341234".to_string(),
+                fs_arn: "arn:aws:elasticfilesystem:us-east-1:123456789012:file-system/fs-12341234"
+                    .to_string(),
+                endpoint_mode: String::new(),
+                service_type: String::new(),
+                client_az: String::new(),
+                network_origin: String::new(),
+                endpoint_ip_address_family: String::new(),
+                service_api_endpoint_url: String::new(),
+                mount_session_cache_path: String::new(),
                 telemetry_config: TelemetryConfig::default(),
                 read_bypass_config: ReadBypassConfig::default(),
                 proxy_logging_level: None,
@@ -624,6 +723,14 @@ jwt_path = baz
                 ),
                 proxy_init_timeout_sec: DEFAULT_PROXY_INIT_TIMEOUT_SEC(),
                 fs_id: "fs-12341234".to_string(),
+                fs_arn: String::new(),
+                endpoint_mode: String::new(),
+                service_type: String::new(),
+                client_az: String::new(),
+                network_origin: String::new(),
+                endpoint_ip_address_family: String::new(),
+                service_api_endpoint_url: String::new(),
+                mount_session_cache_path: String::new(),
                 telemetry_config: TelemetryConfig::default(),
                 read_bypass_config: ReadBypassConfig {
                     requested: false,
@@ -731,6 +838,14 @@ readahead_max_window_size_bytes = {test_value}
                 ),
                 proxy_init_timeout_sec: test_value as u64,
                 fs_id: "fs-12341234".to_string(),
+                fs_arn: String::new(),
+                endpoint_mode: String::new(),
+                service_type: String::new(),
+                client_az: String::new(),
+                network_origin: String::new(),
+                endpoint_ip_address_family: String::new(),
+                service_api_endpoint_url: String::new(),
+                mount_session_cache_path: String::new(),
                 telemetry_config: TelemetryConfig::default(),
                 read_bypass_config: ReadBypassConfig {
                     requested: false,
@@ -915,6 +1030,93 @@ s3_operation_timeout_seconds = 15
         assert_eq!(
             s3_config.s3_operation_attempt_timeout_ms,
             DEFAULT_S3_OPERATION_ATTEMPT_TIMEOUT_MS()
+        );
+    }
+
+    #[test]
+    fn test_validate_mismatched_fs_arn_and_fs_id() {
+        let config_string = r#"
+fips = no
+pid = /tmp/stunnel.pid
+
+[efs]
+accept = 127.0.0.1:21036
+connect = fs-12341234.efs.us-east-1.amazonaws.com:2049
+fs_id = fs-12341234
+fs_arn = arn:aws:elasticfilesystem:us-east-1:123456789012:file-system/fs-99999999
+"#;
+
+        let config = ProxyConfig::from_str(config_string).unwrap();
+        let result = config.validate();
+        assert!(result.is_err());
+        let err_msg = result.unwrap_err().to_string();
+        assert!(err_msg.contains("does not match"));
+    }
+
+    #[test]
+    fn test_parse_config_reads_pre_rename_endpoint_names() {
+        let config_string = r#"
+fips = no
+pid = /tmp/stunnel.pid
+
+[efs]
+accept = 127.0.0.1:21036
+connect = fs-12341234.efs.us-east-1.amazonaws.com:2049
+fs_id = fs-12341234
+endpoint_mode = internet_access
+internet_access_ip_address_family = ipv6
+"#;
+
+        let result_config = ProxyConfig::from_str(config_string).unwrap();
+        assert_eq!(result_config.nested_config.endpoint_mode, ENDPOINT_MODE);
+        assert_eq!(
+            result_config.nested_config.endpoint_ip_address_family,
+            "ipv6"
+        );
+        assert_eq!(result_config.validate().is_ok(), cfg!(feature = "endpoint"));
+    }
+
+    #[test]
+    fn test_parse_config_endpoint_fields() {
+        let config_string = r#"
+fips = no
+pid = /tmp/stunnel.pid
+
+[efs]
+accept = 127.0.0.1:21036
+connect = fs-12341234.efs.us-east-1.amazonaws.com:2049
+fs_id = fs-12341234
+fs_arn = arn:aws:elasticfilesystem:us-east-1:123456789012:file-system/fs-12341234
+endpoint_mode = endpoint
+service_type = elasticfilesystem
+client_az = use1-az1
+network_origin = AWS_NETWORK
+endpoint_ip_address_family = ipv4
+service_api_endpoint_url = https://elasticfilesystem.us-east-1.amazonaws.com
+mount_session_cache_path = /var/run/efs/mount_session_cache.json
+"#;
+
+        let result_config = ProxyConfig::from_str(config_string).unwrap();
+        // Validate passes for matching ARN/ID; a build without endpoint support rejects the mode.
+        assert_eq!(result_config.validate().is_ok(), cfg!(feature = "endpoint"));
+        assert_eq!(result_config.nested_config.endpoint_mode, "endpoint");
+        assert_eq!(
+            result_config.nested_config.service_type,
+            "elasticfilesystem"
+        );
+        assert_eq!(result_config.nested_config.client_az, "use1-az1");
+        assert_eq!(result_config.nested_config.network_origin, "AWS_NETWORK");
+        assert_eq!(
+            result_config.nested_config.endpoint_ip_address_family,
+            "ipv4"
+        );
+        assert_eq!(
+            result_config.nested_config.service_api_endpoint_url,
+            "https://elasticfilesystem.us-east-1.amazonaws.com"
+        );
+        assert_eq!(
+            result_config.nested_config.mount_session_cache_path,
+            "/var/run/efs/mount_session_cache.json"
         );
     }
 }

@@ -6,13 +6,23 @@ import pytest
 from efs_utils_common.config_utils import (
     bootstrap_logging,
     get_config_file_path,
+    get_connection_mode,
     get_efs_proxy_log_level,
+    get_endpoint_ip_address_family,
     get_log_level_from_config,
     read_config,
 )
 from efs_utils_common.constants import (
     CONFIG_FILE,
     CONFIG_SECTION,
+    CONNECTION_MODE_AUTO,
+    CONNECTION_MODE_ENDPOINT,
+    CONNECTION_MODE_ENDPOINTS,
+    CONNECTION_MODE_ITEM,
+    CONNECTION_MODES,
+    ENDPOINT_IP_ADDRESS_FAMILIES,
+    ENDPOINT_IP_ADDRESS_FAMILY_AUTO,
+    ENDPOINT_IP_ADDRESS_FAMILY_ITEM,
     MOUNT_TYPE_EFS,
     MOUNT_TYPE_S3FILES,
     S3FILES_CONFIG_FILE,
@@ -164,3 +174,76 @@ def test_bootstrap_logging_malformed_level_logs_error(tmpdir, caplog):
     finally:
         logger.handlers = original_handlers
         logger.setLevel(original_level)
+
+
+def _config_with_connection_mode(mode=None):
+    config = ConfigParser()
+    config.add_section(CONFIG_SECTION)
+    if mode is not None:
+        config.set(CONFIG_SECTION, CONNECTION_MODE_ITEM, mode)
+    return config
+
+
+def test_get_connection_mode_defaults_to_auto():
+    assert get_connection_mode(_config_with_connection_mode()) == CONNECTION_MODE_AUTO
+
+
+@pytest.mark.parametrize("mode", CONNECTION_MODES)
+def test_get_connection_mode_accepts_every_mode(mode):
+    assert get_connection_mode(_config_with_connection_mode(mode)) == mode
+
+
+def test_get_connection_mode_reads_endpoints_as_endpoint():
+    config = _config_with_connection_mode(CONNECTION_MODE_ENDPOINTS)
+    assert get_connection_mode(config) == CONNECTION_MODE_ENDPOINT
+
+
+def test_get_connection_mode_rejects_internet_access(capsys):
+    """internet_access was the pre-release name of endpoint, and is not kept."""
+    with pytest.raises(SystemExit) as ex:
+        get_connection_mode(_config_with_connection_mode("internet_access"))
+
+    assert 0 != ex.value.code
+    _, err = capsys.readouterr()
+    assert CONNECTION_MODE_ITEM in err
+
+
+def test_get_connection_mode_rejects_unknown_mode(capsys):
+    with pytest.raises(SystemExit) as ex:
+        get_connection_mode(_config_with_connection_mode("public"))
+
+    assert 0 != ex.value.code
+    out, err = capsys.readouterr()
+    assert CONNECTION_MODE_ITEM in err
+
+
+def _config_with_endpoint_ip_address_family(family=None):
+    config = ConfigParser()
+    config.add_section(CONFIG_SECTION)
+    if family is not None:
+        config.set(CONFIG_SECTION, ENDPOINT_IP_ADDRESS_FAMILY_ITEM, family)
+    return config
+
+
+def test_get_endpoint_ip_address_family_defaults_to_auto():
+    assert (
+        get_endpoint_ip_address_family(_config_with_endpoint_ip_address_family())
+        == ENDPOINT_IP_ADDRESS_FAMILY_AUTO
+    )
+
+
+@pytest.mark.parametrize("family", ENDPOINT_IP_ADDRESS_FAMILIES)
+def test_get_endpoint_ip_address_family_accepts_every_family(family):
+    assert (
+        get_endpoint_ip_address_family(_config_with_endpoint_ip_address_family(family))
+        == family
+    )
+
+
+def test_get_endpoint_ip_address_family_rejects_unknown_family(capsys):
+    with pytest.raises(SystemExit) as ex:
+        get_endpoint_ip_address_family(_config_with_endpoint_ip_address_family("ipv5"))
+
+    assert 0 != ex.value.code
+    out, err = capsys.readouterr()
+    assert ENDPOINT_IP_ADDRESS_FAMILY_ITEM in err

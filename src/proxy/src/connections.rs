@@ -54,6 +54,12 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> ProxyStream for T {}
 pub trait PartitionFinder<S: ProxyStream> {
     async fn create_connect_future(&self) -> BoxFuture<'static, Result<S, ConnectError>>;
 
+    /// Connection trace id (`conn`) for this finder's connections, logged on
+    /// lifecycle events; `"unknown"` when unavailable.
+    async fn conn_id(&self) -> String {
+        "unknown".to_string()
+    }
+
     async fn establish_connection(
         &self,
         deadline: Instant,
@@ -72,7 +78,10 @@ pub trait PartitionFinder<S: ProxyStream> {
                 Ok((stream, partition_id, Some(response.scale_up_config)))
             }
             (_, Err(e)) => {
-                warn!("EFS RPC call errored while establishing connection. Error {e}",);
+                warn!(
+                    "conn={} event=bind_failed EFS RPC call errored while establishing connection. Error {e}",
+                    self.conn_id().await
+                );
                 let stream = self.create_connect_future().await.await?;
                 return Ok((stream, None, None));
             }
@@ -96,11 +105,22 @@ pub trait PartitionFinder<S: ProxyStream> {
         proxy_id: ProxyIdentifier,
     ) -> JoinHandle<Result<(S, Result<BindClientResponse, RpcError>), ConnectError>> {
         let connect_future = self.create_connect_future().await;
+        let conn = self.conn_id().await;
         tokio::spawn(async move {
             timeout_at(deadline, async {
                 let mut stream = connect_future.await?;
                 let bind_response =
                     AwsFileRpcClient::bind_client_to_partition(&proxy_id.into(), &mut stream).await;
+                match &bind_response {
+                    Ok(_) => debug!(
+                        "conn={} event=bound BindClientToPartition RPC succeeded",
+                        conn
+                    ),
+                    Err(e) => warn!(
+                        "conn={} event=bind_failed BindClientToPartition RPC failed: {e}",
+                        conn
+                    ),
+                }
                 Ok((stream, bind_response))
             })
             .await
@@ -394,6 +414,10 @@ impl PartitionFinder<TlsStream<TcpStream>> for TlsPartitionFinder {
         let tls_config_copy = self.tls_config.lock().await.clone();
         Box::pin(establish_tls_stream(tls_config_copy))
     }
+
+    async fn conn_id(&self) -> String {
+        self.tls_config.lock().await.conn_id()
+    }
 }
 
 #[cfg(test)]
@@ -575,7 +599,13 @@ mod tests {
         let config_file_path = Path::new("tests/certs/test_config.ini");
         let config_contents = std::fs::read_to_string(config_file_path).unwrap();
         let proxy_config = ProxyConfig::from_str(&config_contents).unwrap();
-        let mut tls_config = TlsConfig::new_from_config(&proxy_config).await.unwrap();
+        let mut tls_config = TlsConfig::new_from_config(
+            &proxy_config,
+            &proxy_config.nested_config.mount_target_addr,
+            None,
+        )
+        .await
+        .unwrap();
         tls_config.client_cert = Zeroizing::new(vec![1, 2]);
         let old_cert = tls_config.client_cert.clone();
         let tls_config_ptr = Arc::new(Mutex::new(tls_config));
@@ -586,7 +616,11 @@ mod tests {
                 if (sigs_hangup_listener.recv().await).is_some() {
                     //Reloading the TLS configuration
                     let mut locked_config = cloned_tls_config_ptr.lock().await;
-                    *locked_config = get_tls_config(&proxy_config).await.unwrap();
+                    let mount_address = locked_config.remote_addr.clone();
+                    let mount_token = locked_config.endpoint_mount_token.clone();
+                    *locked_config = get_tls_config(&proxy_config, &mount_address, mount_token)
+                        .await
+                        .unwrap();
                     tx.send(()).unwrap();
                     break;
                 }
