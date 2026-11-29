@@ -311,9 +311,30 @@ def test_get_dns_name_and_fall_back_ip_address_is_none_botocore_not_present(mock
     utils.assert_called_n_times(get_botocore_client_mock, 2)
 
 
-def test_get_dns_name_and_fall_back_ip_address_cannot_be_resolved(mocker, capsys):
+def test_get_fallback_mount_target_ip_address_without_botocore_skips_az_lookup(
+    mocker,
+):
     """
-    When the fallback to mount target ip address is enabled, the mount target ip address is retrieved but cannot be connected
+    A host without botocore cannot run the fallback, so it must not query instance
+    metadata for the AZ first: an ECS Fargate task would wait out the request timeout
+    before going on to an endpoint.
+    """
+    config = _get_mock_config()
+    mocker.patch("mount_efs.dns_resolver.get_botocore_client", side_effect=[None, None])
+    get_target_az_mock = mocker.patch("mount_efs.dns_resolver.get_target_az")
+
+    with pytest.raises(efs_utils_common.exceptions.FallbackException):
+        dns_resolver.get_fallback_mount_target_ip_address_helper(
+            config, DEFAULT_NFS_OPTIONS, FS_ID
+        )
+
+    utils.assert_not_called(get_target_az_mock)
+
+
+def test_get_dns_name_and_fall_back_ip_address_cannot_be_resolved(mocker):
+    """
+    When the fallback to mount target ip address is enabled, the mount target ip address is retrieved but cannot be
+    connected. The lookup raises instead of exiting, so the caller can still choose an endpoint.
     """
     config = _get_mock_config()
     check_fallback_enabled_mock = mocker.patch(
@@ -329,21 +350,17 @@ def test_get_dns_name_and_fall_back_ip_address_cannot_be_resolved(mocker, capsys
         side_effect=[efs_utils_common.exceptions.FallbackException("timeout")],
     )
 
-    with pytest.raises(SystemExit) as ex:
+    with pytest.raises(
+        efs_utils_common.exceptions.MountTargetUnreachableException
+    ) as excinfo:
         dns_resolver.get_fallback_mount_target_ip_address(
             config, DEFAULT_NFS_OPTIONS, FS_ID, DNS_NAME
         )
 
-    # Assertions must live outside the `with pytest.raises(SystemExit)` block:
-    # once get_fallback_mount_target_ip_address raises SystemExit, control leaves
-    # the block, so any assertions indented inside it would never execute.
-    assert 0 != ex.value.code
-
-    out, err = capsys.readouterr()
-    assert "Failed to resolve" in err
-    # A fallback IP was resolved but is unreachable, so the fatal error reports the
-    # connect failure (not the "cannot be found" branch, which is for a missing IP).
-    assert "Cannot connect to file system mount target ip address" in err
+    assert excinfo.value.ip_address == FALLBACK_IP_ADDRESS
+    assert excinfo.value.message == "timeout"
+    # Callers that catch FallbackException keep working.
+    assert isinstance(excinfo.value, efs_utils_common.exceptions.FallbackException)
 
     utils.assert_called(check_fallback_enabled_mock)
     utils.assert_called(get_fallback_mount_target_ip_mock)

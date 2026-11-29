@@ -59,7 +59,7 @@ AMAZON_LINUX_2_RELEASE_VERSIONS = [
     AMAZON_LINUX_2_RELEASE_ID,
     AMAZON_LINUX_2_PRETTY_NAME,
 ]
-VERSION = "3.4.0"
+VERSION = "4.0.0"
 SERVICE = "elasticfilesystem"
 FS_PREFIX = "fs-"
 
@@ -563,6 +563,27 @@ def get_aws_security_credentials_from_pod_identity(config, value):
     return None
 
 
+def normalize_sts_credentials_expiration(expiration):
+    """Return an STS "Expiration" as ISO-8601, or None if it cannot be converted.
+
+    STS JSON responses encode timestamps as epoch seconds (e.g. 1794443502.0), not ISO-8601.
+    """
+    if isinstance(expiration, bool) or not isinstance(expiration, (int, float)):
+        return expiration
+    try:
+        return datetime.fromtimestamp(expiration, timezone.utc).strftime(
+            CREDENTIALS_EXPIRATION_DATETIME_FORMAT
+        )
+    except (OverflowError, OSError, ValueError) as e:
+        logging.warning(
+            'Could not convert STS credential expiration "%s" to ISO-8601 (%s); certificate '
+            "refresh will fall back to the fixed interval",
+            expiration,
+            e,
+        )
+        return None
+
+
 def get_aws_security_credentials_from_webidentity(
     config: ConfigParser,
     role_arn: str,
@@ -626,7 +647,9 @@ def get_aws_security_credentials_from_webidentity(
                 "AccessKeyId": creds["AccessKeyId"],
                 "SecretAccessKey": creds["SecretAccessKey"],
                 "Token": creds["SessionToken"],
-                "Expiration": creds.get("Expiration"),
+                "Expiration": normalize_sts_credentials_expiration(
+                    creds.get("Expiration")
+                ),
             }
 
     return None
@@ -1569,10 +1592,6 @@ def start_tls_tunnel(child_procs, state, state_file_dir, state_file):
 
     if tunnel is None or not is_pid_running(tunnel.pid):
         log_worker_threads_restart_hint(command)
-        fatal_error(
-            "Failed to initialize %s for %s" % (tunnel_process_name, state_file),
-            "Failed to start %s." % tunnel_process_name,
-        )
         fatal_error(
             "Failed to initialize %s for %s" % (tunnel_process_name, state_file),
             "Failed to start %s." % tunnel_process_name,

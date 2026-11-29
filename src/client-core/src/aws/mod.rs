@@ -1,6 +1,11 @@
+#[cfg(feature = "endpoint")]
+pub mod create_mount_session;
 #[cfg(feature = "aws-sdk")]
 pub mod credentials;
 pub mod cw_publisher;
+#[cfg(feature = "endpoint")]
+pub mod mount_session_cache;
 pub mod s3_client;
+pub mod sni;
 #[cfg(feature = "aws-sdk")]
 pub mod utils;

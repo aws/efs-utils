@@ -571,6 +571,41 @@ def test_get_aws_security_credentials_from_webidentity_real_builds_sts_url_and_p
     assert credentials["Token"] == SESSION_TOKEN_VAL
 
 
+def test_get_aws_security_credentials_from_webidentity_real_normalizes_epoch_expiration(
+    mocker,
+):
+    # STS JSON returns Expiration as epoch seconds; value captured from a real response.
+    config = get_fake_config_with_dns_suffix("amazonaws.com")
+    response = _well_formed_webidentity_response()
+    response["AssumeRoleWithWebIdentityResponse"]["AssumeRoleWithWebIdentityResult"][
+        "Credentials"
+    ]["Expiration"] = 1794443502.0
+    mocker.patch("builtins.open", mocker.mock_open(read_data="FAKE_JWT"))
+    mocker.patch("watchdog.url_request_helper", return_value=response)
+
+    credentials = watchdog.get_aws_security_credentials_from_webidentity(
+        config, ROLE_ARN, WEB_IDENTITY_TOKEN_FILE, "us-east-1"
+    )
+
+    assert credentials["Expiration"] == "2026-11-12T00:31:42Z"
+    assert watchdog.parse_credentials_expiration(credentials["Expiration"]) is not None
+
+
+def test_normalize_sts_credentials_expiration_warns_on_conversion_failure(caplog):
+    with caplog.at_level(logging.WARNING):
+        assert watchdog.normalize_sts_credentials_expiration(1e20) is None
+
+    assert len(caplog.records) == 1
+    assert 'Could not convert STS credential expiration "1e+20"' in caplog.text
+
+
+def test_normalize_sts_credentials_expiration_converts_without_warning(caplog):
+    with caplog.at_level(logging.WARNING):
+        watchdog.normalize_sts_credentials_expiration(1794443502.0)
+
+    assert caplog.records == []
+
+
 def test_get_aws_security_credentials_from_webidentity_real_no_response_returns_none(
     mocker,
 ):

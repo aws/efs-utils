@@ -10,9 +10,14 @@ use tokio::net::TcpStream;
 
 use zeroize::Zeroizing;
 
-use crate::config_parser::ProxyConfig;
+use crate::aws::sni::conn_id_from_token;
+use crate::aws::sni::{build_sni_domain, endpoint_sni_base_domain, EndpointHostnameVerifier};
+use crate::config_parser::{ProxyConfig, ENDPOINT_MODE};
 use crate::connections::configure_stream;
 use crate::error::ConnectError;
+
+/// Logged as the `conn=` value when no connection trace id is available.
+pub const CONN_ID_UNKNOWN: &str = "unknown";
 
 pub const FIPS_COMPLIANT_POLICY_VERSION: &str = "20230317";
 pub struct InsecureAcceptAllCertificatesHandler;
@@ -42,11 +47,19 @@ pub struct TlsConfig {
 
     /// The hostname that is expected to be on the remote server's TLS certificate
     pub server_domain: String,
+
+    /// Used to indicate whether the mount is using endpoint
+    pub is_endpoint_mode: bool,
+
+    /// Used to pass mount tokens for endpoint connections
+    pub endpoint_mount_token: Option<String>,
 }
 
 impl std::fmt::Debug for TlsConfig {
-    /// Redacts credential-bearing material (the private key and the cert, which
-    /// embeds the IAM Connect token); reports only a size for the public CA.
+    /// Redacts credential-bearing material (the private key, the cert, which
+    /// embeds the IAM Connect token, and the endpoint mount token,
+    /// which authorizes the connection); reports only a size for the public CA
+    /// and only presence for the mount token.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TlsConfig")
             .field("fips_enabled", &self.fips_enabled)
@@ -58,21 +71,34 @@ impl std::fmt::Debug for TlsConfig {
             .field("client_private_key", &"[redacted]")
             .field("remote_addr", &self.remote_addr)
             .field("server_domain", &self.server_domain)
+            .field("is_endpoint_mode", &self.is_endpoint_mode)
+            .field(
+                "endpoint_mount_token",
+                &self.endpoint_mount_token.as_ref().map(|_| "[redacted]"),
+            )
             .finish()
     }
 }
 
-pub async fn get_tls_config(proxy_config: &ProxyConfig) -> Result<TlsConfig, anyhow::Error> {
+pub async fn get_tls_config(
+    proxy_config: &ProxyConfig,
+    mount_address: &str,
+    endpoint_mount_token: Option<String>,
+) -> Result<TlsConfig, anyhow::Error> {
+    let is_endpoint_mode = proxy_config.nested_config.endpoint_mode == ENDPOINT_MODE;
+
     let tls_config = TlsConfig::new(
         proxy_config.fips,
         Path::new(&proxy_config.nested_config.ca_file),
         Path::new(&proxy_config.nested_config.client_cert_pem_file),
         Path::new(&proxy_config.nested_config.client_private_key_pem_file),
-        &proxy_config.nested_config.mount_target_addr,
+        mount_address,
         &proxy_config.nested_config.expected_server_hostname_tls,
+        is_endpoint_mode,
+        endpoint_mount_token,
     )
-    .await;
-    let tls_config = tls_config?;
+    .await?;
+
     Ok(tls_config)
 }
 
@@ -139,6 +165,7 @@ impl TlsConfig {
     /// * `remote_addr` - The remote address to establish the TLS connection with
     /// * `server_domain` - The hostname that is expected to be on the certificate that the remote server presents
     ///
+    #[allow(clippy::too_many_arguments)]
     pub async fn new(
         fips_enabled: bool,
         ca_file: &Path,
@@ -146,6 +173,8 @@ impl TlsConfig {
         client_private_key_pem_file: &Path,
         remote_addr: &str,
         server_domain: &str,
+        is_endpoint_mode: bool,
+        endpoint_mount_token: Option<String>,
     ) -> Result<Self> {
         let mut ca_file_contents: Vec<u8> = Vec::new();
         if !ca_file.as_os_str().is_empty() {
@@ -173,10 +202,16 @@ impl TlsConfig {
             client_private_key,
             remote_addr,
             server_domain,
+            is_endpoint_mode,
+            endpoint_mount_token,
         })
     }
 
-    pub async fn new_from_config(config: &ProxyConfig) -> Result<TlsConfig> {
+    pub async fn new_from_config(
+        config: &ProxyConfig,
+        mount_address: &str,
+        endpoint_mount_token: Option<String>,
+    ) -> Result<TlsConfig> {
         let efs_config = &config.nested_config;
 
         let ca_file = Path::new(&efs_config.ca_file);
@@ -186,15 +221,28 @@ impl TlsConfig {
             let error_msg = "One or more required files for TLS config are missing";
             return Err(anyhow::Error::msg(error_msg));
         }
+        let is_endpoint_mode = efs_config.endpoint_mode == ENDPOINT_MODE;
+
         TlsConfig::new(
             config.fips,
             ca_file,
             ca_cert_pem,
             private_key_pem,
-            efs_config.mount_target_addr.as_str(),
+            mount_address,
             efs_config.expected_server_hostname_tls.as_str(),
+            is_endpoint_mode,
+            endpoint_mount_token,
         )
         .await
+    }
+
+    /// The connection trace id (`conn`) for this connection, or
+    /// [`CONN_ID_UNKNOWN`] when it cannot be derived.
+    pub fn conn_id(&self) -> String {
+        self.endpoint_mount_token
+            .as_deref()
+            .and_then(conn_id_from_token)
+            .unwrap_or_else(|| CONN_ID_UNKNOWN.to_string())
     }
 }
 
@@ -202,16 +250,70 @@ impl TlsConfig {
 pub async fn establish_tls_stream(
     tls_config: TlsConfig,
 ) -> Result<TlsStream<TcpStream>, ConnectError> {
+    let conn = tls_config.conn_id();
+    let remote_addr = tls_config.remote_addr.clone();
+
     let config = create_config_builder(&tls_config).build()?;
 
     let tls_connector = TlsConnector::new(config);
 
-    let tcp_stream = configure_stream(TcpStream::connect(tls_config.remote_addr).await?, true);
+    debug!(
+        "conn={} event=tcp_connecting remoteAddr={}",
+        conn, remote_addr
+    );
+    let tcp_stream = match TcpStream::connect(&remote_addr).await {
+        Ok(stream) => configure_stream(stream, true),
+        Err(e) => {
+            warn!(
+                "conn={} event=tcp_connect_failed remoteAddr={} error={}",
+                conn, remote_addr, e
+            );
+            return Err(ConnectError::IoError(e));
+        }
+    };
+    debug!(
+        "conn={} event=tcp_connected remoteAddr={}",
+        conn, remote_addr
+    );
 
-    let tls_stream = tls_connector
-        .connect(&tls_config.server_domain, tcp_stream)
-        .await?;
+    let mut domain = tls_config.server_domain.clone();
+    if tls_config.is_endpoint_mode {
+        if let Some(token) = &tls_config.endpoint_mount_token {
+            domain = build_sni_domain(token, endpoint_sni_base_domain(&tls_config.server_domain));
+        } else {
+            warn!(
+                "conn={} event=missing_mount_token remoteAddr={} Missing mount token for endpoint connection",
+                conn, remote_addr
+            );
+        }
+    }
 
+    // In endpoint mode `domain` is the token-bearing SNI, which is
+    // credential material; log only the expected server hostname instead.
+    let loggable_domain = if tls_config.is_endpoint_mode {
+        &tls_config.server_domain
+    } else {
+        &domain
+    };
+    debug!(
+        "conn={} event=tls_handshake_start remoteAddr={} domain={}",
+        conn, remote_addr, loggable_domain
+    );
+    let tls_stream = match tls_connector.connect(&domain, tcp_stream).await {
+        Ok(stream) => stream,
+        Err(e) => {
+            warn!(
+                "conn={} event=tls_handshake_failed remoteAddr={} error={}",
+                conn, remote_addr, e
+            );
+            return Err(ConnectError::Tls(e));
+        }
+    };
+
+    debug!(
+        "conn={} event=tls_established remoteAddr={}",
+        conn, remote_addr
+    );
     debug!("{:#?}", tls_stream);
     Ok(tls_stream)
 }
@@ -249,11 +351,21 @@ pub fn create_config_builder(tls_config: &TlsConfig) -> s2n_tls::config::Builder
         };
     }
 
-    // If stunnel_check_cert_hostname = false in efs-utils config, then we don't verify the hostname
+    // stunnel_check_cert_hostname = false omits the expected hostname (empty
+    // server_domain): skip hostname verification. Chain validation and the
+    // server name we send are unaffected.
     if tls_config.server_domain.is_empty() {
         config
             .set_verify_host_callback(InsecureAcceptAllCertificatesHandler)
             .expect("Unable to disable host name verification");
+    } else if tls_config.is_endpoint_mode {
+        // The server name we send carries the mount token, so s2n's default
+        // comparison can never match; verify against server_domain instead.
+        config
+            .set_verify_host_callback(EndpointHostnameVerifier {
+                expected_hostname: tls_config.server_domain.clone(),
+            })
+            .expect("Unable to set host name verification");
     }
 
     config

@@ -3,11 +3,12 @@ use std::{
     sync::{atomic::AtomicU64, Arc},
 };
 
-use crate::connections::ProxyStream;
+use crate::{connections::ProxyStream, error::RpcError};
 use bytes::{Buf, BytesMut};
-use tokio::io::AsyncReadExt;
+use onc_rpc::{AuthError, RejectedReply};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::rpc_error::RpcFragmentParseError;
+use super::{rpc_encoder::RpcEncoder, rpc_error::RpcFragmentParseError};
 
 pub const RPC_LAST_FRAG: u32 = 0x80000000;
 pub const RPC_SIZE_MASK: u32 = 0x7FFFFFFF;
@@ -221,6 +222,32 @@ pub async fn read_rpc_bytes(stream: &mut dyn ProxyStream) -> Result<Vec<u8>, tok
     Ok(payload)
 }
 
+/// The RPC error used to answer an NFS call the proxy cannot serve.
+#[derive(Clone, Copy, Debug)]
+pub enum CallRejection {
+    /// MSG_DENIED / AUTH_ERROR / AUTH_BADCRED. The Linux NFS client maps it to EACCES, which
+    /// `mount.nfs4` reports as "access denied by server".
+    AuthError,
+}
+
+/// Reads the next RPC call from `stream` and answers it with `rejection`.
+pub async fn reject_call(
+    stream: &mut dyn ProxyStream,
+    rejection: CallRejection,
+) -> Result<(), RpcError> {
+    let request = read_rpc_bytes(stream).await?;
+    let xid = onc_rpc::RpcMessage::try_from(request.as_slice())?.xid();
+    let reply = match rejection {
+        CallRejection::AuthError => RpcEncoder::encode_rpc_rejected_reply(
+            xid,
+            RejectedReply::AuthError(AuthError::BadCredentials),
+        )?,
+    };
+    stream.write_all(&reply).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
 fn extract_u32_from_bytes(header: &[u8]) -> u32 {
     u32::from_be_bytes([header[0], header[1], header[2], header[3]])
 }
@@ -240,12 +267,39 @@ pub mod test {
         rpc::rpc::{
             BufferedRpcReader, RpcBatch, RpcBufferedReaderError, RPC_MAX_SIZE, RPC_MIN_SIZE,
         },
-        test_utils::generate_rpc_msg_fragments,
+        test_utils::{create_nfs_null_call, generate_rpc_msg_fragments},
     };
     use tokio::io::AsyncRead;
 
-    use super::{RpcFragmentParseError, RPC_HEADER_SIZE, RPC_LAST_FRAG, RPC_SIZE_MASK};
+    use super::{
+        read_rpc_bytes, reject_call, CallRejection, RpcFragmentParseError, RPC_HEADER_SIZE,
+        RPC_LAST_FRAG, RPC_SIZE_MASK,
+    };
     use bytes::{BufMut, BytesMut};
+    use onc_rpc::{AuthError, RejectedReply, ReplyBody};
+    use tokio::io::AsyncWriteExt;
+
+    /// Sends one NFS call with `xid` through `reject_call` and returns the reply bytes.
+    async fn reject_one_call(xid: u32, rejection: CallRejection) -> Vec<u8> {
+        let (mut client, mut proxy) = tokio::io::duplex(1024);
+        client.write_all(&create_nfs_null_call(xid)).await.unwrap();
+
+        reject_call(&mut proxy, rejection).await.unwrap();
+        read_rpc_bytes(&mut client).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_reject_call_with_auth_error() {
+        let bytes = reject_one_call(0x1234_5678, CallRejection::AuthError).await;
+        let reply = onc_rpc::RpcMessage::try_from(bytes.as_slice()).unwrap();
+        assert_eq!(reply.xid(), 0x1234_5678);
+        assert!(matches!(
+            reply.reply_body(),
+            Some(ReplyBody::Denied(RejectedReply::AuthError(
+                AuthError::BadCredentials
+            )))
+        ));
+    }
 
     // Mock reader that returns predefined data
     struct MockReader {

@@ -3,7 +3,6 @@
 # Licensed under the MIT License. See the LICENSE accompanying this file
 # for the specific language governing permissions and limitations under
 # the License.
-import json
 import socket
 
 import pytest
@@ -25,24 +24,7 @@ try:
 except ImportError:
     from urllib.error import HTTPError, URLError
 
-FARGATE_AZ_ID_ENDPOINT = (
-    "http://169.254.170.2"
-    + efs_utils_common.constants.ECS_FARGATE_TASK_METADATA_ENDPOINT_URL_EXTENSION
-)
 INSTANCE_AZ_ID = "use1-az1"
-INSTANCE_DATA_ECS_FARGATE = {
-    "Cluster": "arn:aws:ecs:us-east-1:123456789012:cluster/clusterName",
-    "TaskARN": "arn:aws:ecs:us-east-1:123456789012:task/MyEmptyCluster/bfa2636268144d039771334145e490c5",
-    "Family": "sample-fargate",
-    "Revision": "5",
-    "DesiredStatus": "RUNNING",
-    "KnownStatus": "RUNNING",
-    "Limits": {"CPU": 0.25, "Memory": 512},
-    "PullStartedAt": "2023-07-21T15:45:33.532811081Z",
-    "PullStoppedAt": "2023-07-21T15:45:38.541068435Z",
-    "AvailabilityZone": "us-east-1a",
-}
-INSTANCE_DOCUMENT_ECS_FARGATE = json.dumps(INSTANCE_DATA_ECS_FARGATE)
 
 OPTIONS = {"crossaccount": None}
 DESCRIBE_AVAILABILITY_ZONES_RESPONSE = {
@@ -121,21 +103,6 @@ class MockUrlLibResponse(object):
         return self.data
 
 
-class MockUrlLibResponseECSFargate(object):
-    def __init__(
-        self, code=200, data=INSTANCE_DOCUMENT_ECS_FARGATE, headers=MockHeaders()
-    ):
-        self.code = code
-        self.data = data
-        self.headers = headers
-
-    def getcode(self):
-        return self.code
-
-    def read(self):
-        return self.data
-
-
 def _get_config(is_fargate=False):
     try:
         config = ConfigParser.SafeConfigParser()
@@ -152,11 +119,8 @@ def _get_config(is_fargate=False):
         "dns_name_format",
         "{az}.{fs_id}.efs.{region}.amazonaws.com",
     )
-    config.set(
-        efs_utils_common.constants.CONFIG_SECTION,
-        "az_id",
-        INSTANCE_AZ_ID,
-    )
+    if is_fargate:
+        config.set(efs_utils_common.constants.CONFIG_SECTION, "az_id", INSTANCE_AZ_ID)
     return config
 
 
@@ -269,21 +233,23 @@ def test_get_instance_az_id_missing_instance_az_id(mocker):
     )
 
 
-def test_get_instance_az_id_ecs_fargate(mocker):
-    mocker.patch("os.getenv", return_value="http://169.254.170.2")
-    mocker.patch(
-        "efs_utils_common.metadata.urlopen", return_value=MockUrlLibResponseECSFargate()
-    )
-    mocker.patch(
-        "efs_utils_common.metadata.get_botocore_client", side_effect=[None, None]
-    )
-    mocker.patch(
-        "efs_utils_common.metadata.get_az_id_by_az_name_helper",
-        return_value=DESCRIBE_AVAILABILITY_ZONES_RESPONSE,
-    )
+def test_get_instance_az_id_ecs_fargate_uses_config_without_metadata(mocker):
+    url_open_mock = mocker.patch("efs_utils_common.metadata.urlopen")
+
     assert INSTANCE_AZ_ID == metadata.get_az_id_info_from_instance_metadata(
         _get_config(is_fargate=True), OPTIONS
     )
+    utils.assert_not_called(url_open_mock)
+
+
+def test_get_instance_az_id_configured_az_id_for_any_client(mocker):
+    """A host without instance metadata can set az_id, not only ECS Fargate."""
+    config = _get_config()
+    config.set(efs_utils_common.constants.CONFIG_SECTION, "az_id", "use1-az4")
+    url_open_mock = mocker.patch("efs_utils_common.metadata.urlopen")
+
+    assert "use1-az4" == metadata.get_az_id_info_from_instance_metadata(config, OPTIONS)
+    utils.assert_not_called(url_open_mock)
 
 
 def test_is_ecs_fargate_client_true(mocker):
@@ -292,22 +258,6 @@ def test_is_ecs_fargate_client_true(mocker):
 
 def test_is_ecs_fargate_client_false(mocker):
     assert metadata.is_ecs_fargate_client(_get_config(is_fargate=False)) == False
-
-
-def test_get_instance_az_id_metadata_url_ecs_fargate(mocker):
-    get_env_mock = mocker.patch("os.getenv", return_value="http://169.254.170.2")
-    assert (
-        metadata.get_instance_az_id_metadata_url(_get_config(is_fargate=True))
-        == FARGATE_AZ_ID_ENDPOINT
-    )
-    utils.assert_called_n_times(get_env_mock, 1)
-
-
-def test_get_instance_az_id_metadata_url_ec2(mocker):
-    assert (
-        metadata.get_instance_az_id_metadata_url(_get_config(is_fargate=False))
-        == efs_utils_common.constants.INSTANCE_METADATA_SERVICE_AZ_ID_URL
-    )
 
 
 def test_get_instance_az_id_via_cached_instance_az_identity(mocker):
@@ -383,14 +333,3 @@ def test_get_instance_az_id_fargate_missing_az_id_config_fatal_errors(capsys):
     assert ex.value.code != 0
     _, err = capsys.readouterr()
     assert "Error retrieving AZ ID" in err
-
-
-def test_get_instance_az_id_fargate_metadata_url_env_missing(mocker):
-    """
-    Fargate client whose ECS metadata endpoint env var is unset must degrade
-    gracefully to a None az-id URL (guards against a str + None concat crash).
-    """
-    mocker.patch("os.getenv", return_value=None)
-    assert (
-        metadata.get_instance_az_id_metadata_url(_get_config(is_fargate=True)) is None
-    )

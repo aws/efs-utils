@@ -10,14 +10,25 @@ import logging
 import socket
 
 from efs_utils_common.cloudwatch import create_default_cloudwatchlog_agent_if_not_exist
-from efs_utils_common.constants import CONFIG_SECTION, FS_ID_REGEX_PATTERN
+from efs_utils_common.config_utils import get_connection_mode
+from efs_utils_common.constants import (
+    CONFIG_SECTION,
+    CONNECTION_MODE_AUTO,
+    CONNECTION_MODE_ENDPOINT,
+    CONNECTION_MODE_MOUNT_TARGET,
+    ENDPOINTS_OUTSIDE_REGION_ERROR,
+    FS_ARN_PREFIX,
+    FS_ID_REGEX_PATTERN,
+)
 from efs_utils_common.context import MountContext
 from efs_utils_common.error_reporting import fatal_error
 from efs_utils_common.exceptions import FallbackException
 from efs_utils_common.metadata import (
+    configure_endpoint,
     get_az_id_from_instance_metadata,
     get_dns_name_suffix,
     get_target_region,
+    parse_fs_arn_device,
 )
 from efs_utils_common.network_utils import (
     dns_name_can_be_resolved,
@@ -26,7 +37,7 @@ from efs_utils_common.network_utils import (
 from efs_utils_common.process_utils import add_field_in_options
 
 
-def get_dns_name_and_mount_target_ip_address(config, fs_id, options):
+def get_dns_name(config, fs_id, options):
     def _validate_replacement_field_count(format_str, expected_ct):
         if format_str.count("{") != expected_ct or format_str.count("}") != expected_ct:
             raise ValueError(
@@ -54,6 +65,10 @@ def get_dns_name_and_mount_target_ip_address(config, fs_id, options):
                 "This is required for S3Files mounts using {az_id} in dns_name_format. "
                 "You can also specify the AZ ID directly using the mount option: -o azid=<az-id>."
             )
+            # Without an AZ ID we cannot tell whether a mount target or an endpoint
+            # would serve this mount, so say both.
+            if get_connection_mode(config) != CONNECTION_MODE_MOUNT_TARGET:
+                err_msg += " " + ENDPOINTS_OUTSIDE_REGION_ERROR
             fatal_error(err_msg)
     region = None
     if "{region}" in dns_name_format:
@@ -69,7 +84,18 @@ def get_dns_name_and_mount_target_ip_address(config, fs_id, options):
         logging.debug("Using dns_name_suffix %s", dns_name_suffix)
 
     _validate_replacement_field_count(dns_name_format, expected_replacement_field_ct)
-    dns_name = dns_name_format.format(**format_args)
+    return dns_name_format.format(**format_args)
+
+
+def get_dns_name_and_mount_target_ip_address(config, fs_id, options):
+    connection_mode = get_connection_mode(config)
+
+    if connection_mode == CONNECTION_MODE_ENDPOINT:
+        # Before the DNS name, which needs the client AZ ID that this checks for.
+        configure_endpoint(config, options, fs_id)
+        return get_dns_name(config, fs_id, options), None
+
+    dns_name = get_dns_name(config, fs_id, options)
 
     if "mounttargetip" in options:
         ip_address = options.get("mounttargetip")
@@ -90,14 +116,20 @@ def get_dns_name_and_mount_target_ip_address(config, fs_id, options):
                 ip_address=ip_address, fallback_message=fallback_message
             )
 
-    if dns_name_can_be_resolved(dns_name):
+    resolved, dns_error = dns_name_can_be_resolved(dns_name)
+    if resolved:
         return dns_name, None
 
     logging.info(
         "Failed to resolve %s",
         dns_name,
     )
-    throw_dns_resolve_failure(dns_name)
+
+    if dns_error == socket.EAI_NONAME and connection_mode == CONNECTION_MODE_AUTO:
+        configure_endpoint(config, options, fs_id)
+        return dns_name, None
+    else:
+        throw_dns_resolve_failure(dns_name)
 
 
 def throw_dns_resolve_failure(dns_name):
@@ -131,6 +163,11 @@ def throw_ip_address_connect_failure(
 def match_device(config, device, options):
     context = MountContext()
     """Return the S3Files id, the remote path, and the az to mount"""
+
+    # Check for ARN before splitting on ':' (ARNs contain multiple colons)
+    if device.startswith(FS_ARN_PREFIX):
+        fs_id, path = parse_fs_arn_device(device, options)
+        return fs_id, path, None
 
     try:
         remote, path = device.split(":", 1)
@@ -191,7 +228,7 @@ def match_device(config, device, options):
                     % (hostname, remote, options["azid"], az_id)
                 )
 
-            expected_dns_name, _ = get_dns_name_and_mount_target_ip_address(
+            expected_dns_name = get_dns_name(
                 config, fs_id, add_field_in_options(options, "azid", az_id)
             )
 

@@ -84,8 +84,7 @@ FQDN_REGEX_PATTERN = re.compile(
     r"(?P<region>[a-z0-9-]+)\.(?P<dns_name_suffix>[a-z0-9.-]+)$"
 )
 
-# The azid is only used for S3Files DNS name resolution
-MOUNT_TYPE_SPECIFIC_UNSUPPORTED_OPTIONS = ["azid"]
+MOUNT_TYPE_SPECIFIC_UNSUPPORTED_OPTIONS = []
 
 
 def parse_arguments_early_exit(args=None):

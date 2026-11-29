@@ -8,20 +8,26 @@ use crate::{
     },
     awsfile_rpc::{PartitionId, RpcClient},
     config::channel_init_config::ChannelInitConfig,
-    config_parser::ProxyConfig,
+    config_parser::{ProxyConfig, ENDPOINT_MODE},
     connections::{configure_stream, PartitionFinder, ProxyStream},
-    error::RpcError,
+    error::{ConnectError, RpcError},
     proxy::Proxy,
     proxy_builder::ProxyBuilder,
     proxy_identifier::ProxyIdentifier,
     proxy_task::PerformanceStats,
+    rpc::rpc::{reject_call, CallRejection},
     shutdown::{ShutdownHandle, ShutdownReason},
     status_reporter::{self, StatusReporter},
+    tls::TlsConfig,
     utils::create_deadline,
 };
 use log::{debug, error, info, warn};
 use std::{sync::Arc, time::Duration};
-use tokio::{net::TcpListener, sync::mpsc, time::Instant};
+use tokio::{
+    net::TcpListener,
+    sync::{mpsc, Mutex},
+    time::Instant,
+};
 use tokio_util::sync::CancellationToken;
 
 pub const METRICS_EMISSION_PERIOD: Duration = Duration::from_secs(60);
@@ -40,8 +46,12 @@ pub const DEFAULT_SCALE_UP_BACKOFF: Duration = Duration::from_secs(300);
 pub const DEFAULT_RECONNECT_BACKOFF_BASE: Duration = Duration::from_secs(1);
 pub const DEFAULT_RECONNECT_BACKOFF_CAP: Duration = Duration::from_secs(60);
 
+// An incarnation that ends sooner than this counts as a failed connect, so a connection that is
+// accepted and then immediately fails still backs off.
+pub const MIN_HEALTHY_INCARNATION: Duration = Duration::from_secs(10);
+
 /// `base * 2^failures`, capped. `failures` is the count before the current attempt.
-fn reconnect_backoff(failures: u32) -> Duration {
+fn reconnect_backoff_ceiling(failures: u32) -> Duration {
     let base = DEFAULT_RECONNECT_BACKOFF_BASE;
     let cap = DEFAULT_RECONNECT_BACKOFF_CAP;
     // Saturating shift so a large count can't overflow.
@@ -71,6 +81,14 @@ async fn verify_peer(
         .unwrap_or_else(|e| {
             crate::peer_owner::PeerVerdict::Reject(format!("peer-owner check task failed: {e}"))
         })
+}
+
+/// Equal jitter over `reconnect_backoff_ceiling`: uniform in [ceiling/2, ceiling]. Clients that
+/// failed in the same second (e.g. throttled CreateMountSession) otherwise retry in lockstep.
+fn reconnect_backoff(failures: u32) -> Duration {
+    use rand::Rng;
+    let ceiling = reconnect_backoff_ceiling(failures);
+    rand::thread_rng().gen_range(ceiling / 2..=ceiling)
 }
 
 pub const DEFAULT_SCALE_UP_CONFIG: ScaleUpConfig = ScaleUpConfig {
@@ -208,12 +226,14 @@ impl<S: ProxyStream> Controller<S> {
         token: CancellationToken,
         rpc_client: T,
         s3_client_builder: V,
+        tls_config: Option<Arc<Mutex<TlsConfig>>>,
     ) -> Option<ShutdownReason> {
         let mut ready_connections = None;
+
         // Main Proxy incarnation management loop
         loop {
             info!("Starting new incarnation of proxy");
-            let (nfs_client, peer_addr) = match self.listener.accept().await {
+            let (mut nfs_client, peer_addr) = match self.listener.accept().await {
                 Ok((client, socket_addr)) => {
                     self.proxy_id.increment();
                     info!(
@@ -293,10 +313,18 @@ impl<S: ProxyStream> Controller<S> {
                     connections
                 }
                 None => {
-                    let result = self
-                        .partition_finder
-                        .establish_connection(init_deadline, self.proxy_id)
-                        .await;
+                    let result = if self.proxy_config.nested_config.endpoint_mode == ENDPOINT_MODE {
+                        if let Some(config) = &tls_config {
+                            self.connect_endpoint_with_retry(config, &token, init_deadline)
+                                .await
+                        } else {
+                            panic!("Missing TLS configuration in endpoint mode");
+                        }
+                    } else {
+                        self.partition_finder
+                            .establish_connection(init_deadline, self.proxy_id)
+                            .await
+                    };
 
                     // Cloned: emit_nfs_reachability borrows self mutably.
                     let fs_id = self.proxy_config.nested_config.fs_id.clone();
@@ -304,17 +332,22 @@ impl<S: ProxyStream> Controller<S> {
 
                     match result {
                         Ok((s, partition_id, scale_up_config)) => {
-                            self.consecutive_connect_failures = 0;
                             (partition_id, vec![s], scale_up_config)
                         }
                         Err(e) => {
+                            if let Some(rejection) = Self::call_rejection(&e) {
+                                self.reject_nfs_client(&mut nfs_client, rejection, init_deadline)
+                                    .await;
+                            }
                             // Back off before retrying, else an unreachable EFS spins the loop.
                             let backoff = reconnect_backoff(self.consecutive_connect_failures);
                             self.consecutive_connect_failures =
                                 self.consecutive_connect_failures.saturating_add(1);
                             warn!(
-                                "Failed to establish an initial connection to EFS. Error: {e}. \
+                                "conn={} event=all_endpoints_unreachable fsId={} Failed to establish an initial connection to EFS. Error: {e}. \
                                  Backing off {backoff:?} (consecutive failures: {})",
+                                self.partition_finder.conn_id().await,
+                                self.proxy_config.nested_config.fs_id,
                                 self.consecutive_connect_failures
                             );
                             // Race the backoff against shutdown so a cancel isn't blocked by it.
@@ -418,6 +451,7 @@ impl<S: ProxyStream> Controller<S> {
             )
             .await;
 
+            let incarnation_start = Instant::now();
             let status_loop_result = self
                 .run_proxy_status_loop(
                     &mut proxy,
@@ -428,10 +462,15 @@ impl<S: ProxyStream> Controller<S> {
                 )
                 .await;
 
-            if let StatusLoopResult::RestartWithConnections(connections) = status_loop_result {
-                ready_connections = Some(connections);
-                shutdown.exit(Some(ShutdownReason::NeedsRestart)).await;
-            }
+            let handed_over = match status_loop_result {
+                StatusLoopResult::RestartWithConnections(connections) => {
+                    ready_connections = Some(connections);
+                    shutdown.exit(Some(ShutdownReason::NeedsRestart)).await;
+                    true
+                }
+                StatusLoopResult::Break => false,
+            };
+            let backoff = self.on_incarnation_end(incarnation_start.elapsed(), handed_over);
 
             if let Some(count) = self.restart_count.checked_add(1) {
                 self.restart_count = count;
@@ -462,7 +501,47 @@ impl<S: ProxyStream> Controller<S> {
                 }
                 reason => return reason,
             }
+
+            if let Some(backoff) = backoff {
+                let conn = self.partition_finder.conn_id().await;
+                let fs_id = &self.proxy_config.nested_config.fs_id;
+                let failures = self.consecutive_connect_failures;
+                if backoff.is_zero() {
+                    info!(
+                        "conn={conn} event=incarnation_short_lived fsId={fs_id} Incarnation ended within {MIN_HEALTHY_INCARNATION:?}. \
+                         Reconnecting immediately (consecutive failures: {failures})"
+                    );
+                } else {
+                    warn!(
+                        "conn={conn} event=incarnation_short_lived fsId={fs_id} Incarnation ended within {MIN_HEALTHY_INCARNATION:?}. \
+                         Backing off {backoff:?} (consecutive failures: {failures})"
+                    );
+                    tokio::select! {
+                        _ = tokio::time::sleep(backoff) => {}
+                        _ = token.cancelled() => return None,
+                    }
+                }
+            }
         }
+    }
+
+    /// Counts a short-lived incarnation as a failed connect and returns the backoff before the
+    /// next accept; `None` if it wasn't a failure. A single short incarnation (e.g. a one-off
+    /// reset) gets a zero backoff; only repeated ones wait.
+    fn on_incarnation_end(&mut self, lived: Duration, handed_over: bool) -> Option<Duration> {
+        if lived >= MIN_HEALTHY_INCARNATION {
+            self.consecutive_connect_failures = 0;
+            return None;
+        }
+        if handed_over {
+            return None;
+        }
+        let failures = self.consecutive_connect_failures;
+        self.consecutive_connect_failures = failures.saturating_add(1);
+        Some(match failures {
+            0 => Duration::ZERO,
+            n => reconnect_backoff(n - 1),
+        })
     }
 
     pub(crate) async fn run_proxy_status_loop(
@@ -639,17 +718,53 @@ impl<S: ProxyStream> Controller<S> {
             publisher.publish_nfs_reachability(is_reachable, fs_id);
         }
     }
+
+    /// The RPC error that tells the kernel why the mount failed, for connect errors where
+    /// retrying cannot help. Other errors close the connection and the kernel reconnects.
+    pub(crate) fn call_rejection(error: &ConnectError) -> Option<CallRejection> {
+        match error {
+            ConnectError::AccessDenied => Some(CallRejection::AuthError),
+            _ => None,
+        }
+    }
+
+    /// Fails the pending NFS call with an RPC error, so the mount fails right away instead of
+    /// hanging until it times out.
+    async fn reject_nfs_client(
+        &self,
+        nfs_client: &mut dyn ProxyStream,
+        rejection: CallRejection,
+        deadline: Instant,
+    ) {
+        let fs_id = &self.proxy_config.nested_config.fs_id;
+        match tokio::time::timeout_at(deadline, reject_call(nfs_client, rejection)).await {
+            Ok(Ok(())) => {
+                info!("conn=unknown event=nfs_call_rejected fsId={fs_id} rejection={rejection:?}")
+            }
+            Ok(Err(e)) => warn!(
+                "conn=unknown event=nfs_call_reject_failed fsId={fs_id} rejection={rejection:?} error={e}"
+            ),
+            Err(_) => warn!(
+                "conn=unknown event=nfs_call_reject_timed_out fsId={fs_id} rejection={rejection:?}"
+            ),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
+        aws::s3_client::S3ClientStandardBuilder,
+        awsfile_rpc::AwsFileRpcClient,
         config::channel_init_config::ChannelInitConfig,
         proxy_builder::ProxyBuilder,
         status_reporter::create_status_channel,
-        test_utils::{make_test_controller, MockCloudWatchClient, MockPartitionFinder},
+        test_utils::{
+            create_nfs_null_call, make_test_controller, MockCloudWatchClient, MockPartitionFinder,
+        },
     };
+    use tokio::io::AsyncWriteExt;
     use tokio::net::TcpStream;
     use tokio_util::sync::CancellationToken;
 
@@ -720,6 +835,40 @@ mod tests {
         assert_eq!(0, controller.consecutive_connect_failures);
         let _client = TcpStream::connect(addr).await.unwrap();
         controller.listener.accept().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "Missing TLS configuration in endpoint mode")]
+    async fn endpoint_run_panics_without_tls_config() {
+        let (_status_requester, status_reporter) = create_status_channel();
+        let mut proxy_config = ProxyConfig::default();
+        proxy_config.nested_config.endpoint_mode = ENDPOINT_MODE.to_string();
+        let mut controller = Controller::<TcpStream>::new(
+            "127.0.0.1:0",
+            proxy_config,
+            Arc::new(MockPartitionFinder),
+            status_reporter,
+            None,
+        )
+        .await;
+        // The test client is not the kernel NFS client, so admit it.
+        controller.peer_verifier = |_, _| crate::peer_owner::PeerVerdict::Admit;
+        let listen_addr = controller.listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let mut client = TcpStream::connect(listen_addr).await.unwrap();
+            client.write_all(&[1]).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+
+        controller
+            .run(
+                CancellationToken::new(),
+                AwsFileRpcClient,
+                S3ClientStandardBuilder,
+                None,
+            )
+            .await;
     }
 
     #[tokio::test]
@@ -876,21 +1025,50 @@ mod tests {
     // waits only the base so transient reconnects recover quickly.
     #[test]
     fn test_reconnect_backoff_grows_and_caps() {
-        assert_eq!(reconnect_backoff(0), DEFAULT_RECONNECT_BACKOFF_BASE); // 1s
-        assert_eq!(reconnect_backoff(1), Duration::from_secs(2));
-        assert_eq!(reconnect_backoff(2), Duration::from_secs(4));
-        assert_eq!(reconnect_backoff(4), Duration::from_secs(16));
-        assert_eq!(reconnect_backoff(5), Duration::from_secs(32));
+        assert_eq!(reconnect_backoff_ceiling(0), DEFAULT_RECONNECT_BACKOFF_BASE); // 1s
+        assert_eq!(reconnect_backoff_ceiling(1), Duration::from_secs(2));
+        assert_eq!(reconnect_backoff_ceiling(2), Duration::from_secs(4));
+        assert_eq!(reconnect_backoff_ceiling(4), Duration::from_secs(16));
+        assert_eq!(reconnect_backoff_ceiling(5), Duration::from_secs(32));
         // 2^6 * 1s = 64s > 60s cap
-        assert_eq!(reconnect_backoff(6), DEFAULT_RECONNECT_BACKOFF_CAP);
+        assert_eq!(reconnect_backoff_ceiling(6), DEFAULT_RECONNECT_BACKOFF_CAP);
         // Very large counts must saturate to the cap, not overflow/panic.
-        assert_eq!(reconnect_backoff(1000), DEFAULT_RECONNECT_BACKOFF_CAP);
+        assert_eq!(
+            reconnect_backoff_ceiling(1000),
+            DEFAULT_RECONNECT_BACKOFF_CAP
+        );
+    }
+
+    // The jittered backoff stays within [ceiling/2, ceiling], never exceeds the cap, and
+    // actually spreads (a constant `ceiling` would satisfy the bounds alone).
+    #[test]
+    fn test_reconnect_backoff_jitter_within_bounds() {
+        for failures in [0, 3, 10, 1000] {
+            let ceiling = reconnect_backoff_ceiling(failures);
+            let mut min = Duration::MAX;
+            let mut max = Duration::ZERO;
+            for _ in 0..1000 {
+                let b = reconnect_backoff(failures);
+                assert!(
+                    b >= ceiling / 2 && b <= ceiling,
+                    "failures={failures} backoff={b:?}"
+                );
+                assert!(b <= DEFAULT_RECONNECT_BACKOFF_CAP);
+                min = min.min(b);
+                max = max.max(b);
+            }
+            if failures == 3 {
+                // 1,000 draws from a 4 s-wide range all landing on one value would be a
+                // broken RNG, not jitter.
+                assert!(min < max, "failures=3 backoff did not vary: {min:?}");
+            }
+        }
+        assert!(reconnect_backoff(0) >= Duration::from_millis(500));
     }
 
     // peek() reconnect-handoff tests: a connection that is accepted but never sends data is
     // dropped after PEEK_FIRST_BYTE_TIMEOUT, and the NFS client's connection is then serviced.
     use crate::test_utils::make_signaling_controller;
-    use tokio::io::AsyncWriteExt as _;
 
     fn spawn_run(
         controller: Controller<TcpStream>,
@@ -899,6 +1077,7 @@ mod tests {
             CancellationToken::new(),
             crate::awsfile_rpc::AwsFileRpcClient,
             crate::aws::s3_client::S3ClientStandardBuilder,
+            None,
         ))
     }
 
@@ -993,5 +1172,151 @@ mod tests {
             rx.try_recv().is_err(),
             "a rejected peer was served: establish_connection was reached"
         );
+    }
+
+    #[tokio::test]
+    async fn short_lived_incarnation_counts_as_a_failure() {
+        let publisher = Arc::new(MockCloudWatchClient::new());
+        let mut controller = make_test_controller(publisher, Duration::from_secs(60)).await;
+        let short = Duration::from_secs(1);
+
+        assert_eq!(
+            controller.on_incarnation_end(short, false),
+            Some(Duration::ZERO)
+        );
+        assert!(controller.on_incarnation_end(short, false).unwrap() > Duration::ZERO);
+        assert_eq!(controller.consecutive_connect_failures, 2);
+
+        assert!(controller
+            .on_incarnation_end(MIN_HEALTHY_INCARNATION, false)
+            .is_none());
+        assert_eq!(controller.consecutive_connect_failures, 0);
+    }
+
+    // A scale-up handover is not a failure, but a long-lived one still clears the counter.
+    #[tokio::test]
+    async fn handover_resets_the_counter_only_if_long_lived() {
+        let publisher = Arc::new(MockCloudWatchClient::new());
+        let mut controller = make_test_controller(publisher, Duration::from_secs(60)).await;
+        controller.consecutive_connect_failures = 2;
+
+        assert!(controller
+            .on_incarnation_end(Duration::from_secs(1), true)
+            .is_none());
+        assert_eq!(controller.consecutive_connect_failures, 2);
+
+        assert!(controller
+            .on_incarnation_end(MIN_HEALTHY_INCARNATION, true)
+            .is_none());
+        assert_eq!(controller.consecutive_connect_failures, 0);
+    }
+
+    // Each connect succeeds but the connection is already closed by the peer, so the
+    // incarnation ends at once; the wait before the next connect must grow. Real time: the
+    // incarnation ends on socket I/O.
+    #[tokio::test]
+    async fn immediately_failing_incarnations_back_off() {
+        let (addr, controller, mut rx, mut status_requester) =
+            crate::test_utils::make_signaling_controller_with(true).await;
+        let _handle = spawn_run(controller);
+
+        let mut attempts = Vec::new();
+        let mut restarts = 0;
+        for _ in 0..4 {
+            let mut nfs_client = TcpStream::connect(addr).await.unwrap();
+            nfs_client.write_all(&[0x80, 0, 0, 0x28]).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .expect("controller connected again")
+                .unwrap();
+            attempts.push(Instant::now());
+            restarts = status_requester
+                .wait_for_restart_above(restarts)
+                .await
+                .unwrap();
+        }
+
+        // The first short-lived incarnation reconnects at once, the second waits [0.5s, 1s] and
+        // the third [1s, 2s]; a reset counter would never wait.
+        assert!(attempts[1] - attempts[0] < Duration::from_millis(500));
+        assert!(attempts[3] - attempts[2] >= Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn reject_nfs_client_answers_the_pending_call() {
+        let controller = make_test_controller(
+            Arc::new(MockCloudWatchClient::new()),
+            METRICS_EMISSION_PERIOD,
+        )
+        .await;
+        let (mut kernel, mut nfs_client) = tokio::io::duplex(1024);
+        kernel
+            .write_all(&create_nfs_null_call(0x1234_5678))
+            .await
+            .unwrap();
+
+        controller
+            .reject_nfs_client(
+                &mut nfs_client,
+                CallRejection::AuthError,
+                create_deadline(Duration::from_secs(5)),
+            )
+            .await;
+
+        let reply = crate::rpc::rpc::read_rpc_bytes(&mut kernel).await.unwrap();
+        let reply = onc_rpc::RpcMessage::try_from(reply.as_slice()).unwrap();
+        assert_eq!(reply.xid(), 0x1234_5678);
+    }
+
+    #[tokio::test]
+    async fn reject_nfs_client_returns_when_the_client_is_gone() {
+        let controller = make_test_controller(
+            Arc::new(MockCloudWatchClient::new()),
+            METRICS_EMISSION_PERIOD,
+        )
+        .await;
+        let (kernel, mut nfs_client) = tokio::io::duplex(1024);
+        drop(kernel);
+
+        controller
+            .reject_nfs_client(
+                &mut nfs_client,
+                CallRejection::AuthError,
+                create_deadline(Duration::from_secs(5)),
+            )
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reject_nfs_client_returns_at_the_deadline() {
+        let controller = make_test_controller(
+            Arc::new(MockCloudWatchClient::new()),
+            METRICS_EMISSION_PERIOD,
+        )
+        .await;
+        let (_kernel, mut nfs_client) = tokio::io::duplex(1024);
+
+        controller
+            .reject_nfs_client(
+                &mut nfs_client,
+                CallRejection::AuthError,
+                create_deadline(Duration::from_secs(1)),
+            )
+            .await;
+    }
+
+    #[test]
+    fn call_rejection_only_for_terminal_connect_errors() {
+        assert!(matches!(
+            Controller::<TcpStream>::call_rejection(&ConnectError::AccessDenied),
+            Some(CallRejection::AuthError)
+        ));
+        for error in [
+            ConnectError::Timeout,
+            ConnectError::Cancelled,
+            ConnectError::MaxAttemptsExceeded,
+        ] {
+            assert!(Controller::<TcpStream>::call_rejection(&error).is_none());
+        }
     }
 }

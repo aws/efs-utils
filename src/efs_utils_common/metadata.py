@@ -48,20 +48,23 @@ except ImportError:
 from efs_utils_common.config_utils import (
     get_boolean_config_item_value,
     get_config_file_path,
+    get_connection_mode,
     get_url_request_timeout,
 )
 from efs_utils_common.constants import (
     AWS_FIPS_ENDPOINT_CONFIG_ENV,
     CONFIG_FILE_SETTINGS_HELP_URL,
     CONFIG_SECTION,
+    CONNECTION_MODE_ENDPOINT,
+    CONNECTION_MODE_MOUNT_TARGET,
     DEFAULT_GET_AWS_EC2_METADATA_TOKEN_RETRY_COUNT,
     DEFAULT_URL_REQUEST_TIMEOUT_SEC,
     DISABLE_FETCH_EC2_METADATA_TOKEN_ITEM,
     ECS_FARGATE_CLIENT_IDENTIFIER,
-    ECS_FARGATE_TASK_METADATA_ENDPOINT_ENV,
-    ECS_FARGATE_TASK_METADATA_ENDPOINT_URL_EXTENSION,
+    ENDPOINTS_OUTSIDE_REGION_ERROR,
     FIPS_REGION_PREFIXES,
     FIPS_REGIONS_HELP_URL,
+    FS_ARN_DEVICE_REGEX_TEMPLATE,
     IMDS_OUTAGE_RETRY_FIRST_DELAY_SEC,
     IMDS_OUTAGE_RETRY_WINDOW_SEC,
     INSTANCE_METADATA_SERVICE_AZ_ID_URL,
@@ -69,6 +72,8 @@ from efs_utils_common.constants import (
     INSTANCE_METADATA_TOKEN_URL,
     MOUNT_TYPE_S3FILES,
     NAMED_PROFILE_HELP_URL,
+    NETWORK_ORIGIN_AWS,
+    NETWORK_ORIGIN_EXTERNAL,
 )
 from efs_utils_common.error_reporting import fatal_error
 from efs_utils_common.exceptions import FallbackException
@@ -134,15 +139,56 @@ STUNNEL_EFS_CONFIG = {
 VALID_REGION_PATTERN = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?")
 
 
-def get_target_region(config, options):
-    def _fatal_error(message):
+def validate_arn_region(arn_region, options):
+    """Ensure mount option region (if set) matches ARN region, then inject it."""
+    if "region" in options and options["region"] != arn_region:
         fatal_error(
-            'Error retrieving region. Please set the "region" parameter '
-            "in the efs-utils configuration file or specify it as a "
-            "mount option.",
-            message,
+            'Region in mount option "%s" conflicts with region in ARN "%s". '
+            "Remove the region mount option or ensure it matches the ARN."
+            % (options["region"], arn_region)
+        )
+    options["region"] = arn_region
+
+
+def parse_fs_arn_device(device, options):
+    """
+    Parse a file system ARN mount device. Returns (fs_id, path).
+
+    Validates ARN format, service match, region consistency with mount
+    options, and rejects the "az" option (prefer "azid" with ARN).
+    """
+    context = MountContext()
+    pattern = re.compile(FS_ARN_DEVICE_REGEX_TEMPLATE % context.service)
+    device_match = pattern.match(device)
+    if not device_match:
+        fatal_error(
+            'Invalid file system ARN: "%s". '
+            "Expected format: "
+            "arn:{partition}:%s:{region}:{account}:file-system/{fs-id}"
+            % (device, context.service)
         )
 
+    fs_id = device_match.group("fs_id")
+    fs_arn = device_match.group("arn")
+    arn_region = device_match.group("region")
+    path = device_match.group("path") or "/"
+
+    validate_arn_region(arn_region, options)
+
+    # Prefer azid over az names; az is not supported with ARN.
+    if "az" in options and options["az"]:
+        fatal_error(
+            'The "az" mount option is not supported with file system ARN. '
+            "AZ names are not consistent across accounts. "
+            'Use the "azid" option with an AZ ID (e.g. use1-az1) instead.'
+        )
+
+    context.fs_arn = fs_arn
+    return fs_id, path
+
+
+def get_configured_region(config, options):
+    """The region set by the caller, or None if none of the three places has one."""
     if "region" in options:
         region = options.get("region")
         if not VALID_REGION_PATTERN.fullmatch(region):
@@ -154,10 +200,34 @@ def get_target_region(config, options):
     if env_region:
         return env_region
 
+    return get_config_file_region(config)
+
+
+def get_config_file_region(config):
+    """The "region" config item, or None if it is unset."""
     try:
         return config.get(CONFIG_SECTION, "region")
     except NoOptionError:
-        pass
+        return None
+
+
+def get_target_region(config, options):
+    def _fatal_error(message):
+        user_message = (
+            'Error retrieving region. Please set the "region" parameter '
+            "in the efs-utils configuration file or specify it as a "
+            "mount option."
+        )
+        # Without a region the mount fails before efs-utils can tell where the client is,
+        # so unless the mount is pinned to a mount target, also say endpoints need the
+        # client to be in the file system's region.
+        if get_connection_mode(config) != CONNECTION_MODE_MOUNT_TARGET:
+            user_message += " " + ENDPOINTS_OUTSIDE_REGION_ERROR
+        fatal_error(user_message, message)
+
+    configured_region = get_configured_region(config, options)
+    if configured_region:
+        return configured_region
 
     try:
         return get_region_from_instance_metadata(config)
@@ -181,6 +251,17 @@ def get_target_region(config, options):
     _fatal_error(metadata_exception)
 
 
+def get_target_az(config, options):
+    if "az" in options:
+        return options.get("az")
+
+    try:
+        return get_az_from_instance_metadata(config)
+    except Exception as e:
+        logging.warning("Get AZ via metadata service call failed, %s", e)
+    return None
+
+
 def get_region_from_instance_metadata(config):
     instance_identity = get_instance_identity_info_from_instance_metadata(
         config, "region"
@@ -193,6 +274,27 @@ def get_region_from_instance_metadata(config):
         )
 
     return instance_identity
+
+
+def get_instance_client_region(config):
+    """The region the client runs in according to EC2 instance metadata, or None."""
+    # ECS Fargate tasks cannot reach EC2 instance metadata, so don't wait on it.
+    if is_ecs_fargate_client(config):
+        return None
+    try:
+        return get_region_from_instance_metadata(config)
+    except Exception as e:
+        logging.debug("Unable to determine the client region, %s", e)
+        return None
+
+
+def get_client_region(config, options):
+    """
+    The region the client runs in, or None if it is unknown. Without instance metadata
+    this is the configured region (the file system ARN, the "region" mount option,
+    AWS_REGION or the "region" config item), the region a declared AZ ID belongs to.
+    """
+    return get_instance_client_region(config) or get_configured_region(config, options)
 
 
 def get_az_from_instance_metadata(config):
@@ -220,18 +322,19 @@ def get_az_id_from_instance_metadata(config, options):
 
 
 def get_az_id_info_from_instance_metadata(config, options):
-    logging.debug("Retrieve availability-zone-id from instance metadata")
+    """
+    The client's AZ ID for a mount target DNS name, or None if there is none. An ECS
+    Fargate client has to set it in the config file.
+    """
+    az_id = get_client_az_id(config, options)
+    if az_id is None and is_ecs_fargate_client(config):
+        fatal_error("Error retrieving AZ ID. This needs to be set in the config file.")
+    return az_id
 
-    # For ECS Fargate clients, check if az_id is configured directly
-    if is_ecs_fargate_client(config):
-        try:
-            return config.get(CONFIG_SECTION, "az_id")
-        except NoOptionError:
-            fatal_error(
-                "Error retrieving AZ ID. This needs to be set in the config file."
-            )
 
-    instance_az_id_url = get_instance_az_id_metadata_url(config)
+def request_instance_az_id(config):
+    """The AZ ID from EC2 instance metadata, or None if it cannot be retrieved."""
+    instance_az_id_url = INSTANCE_METADATA_SERVICE_AZ_ID_URL
     metadata_unsuccessful_resp = (
         "Unsuccessful retrieval of metadata at %s." % instance_az_id_url
     )
@@ -260,20 +363,90 @@ def get_az_id_info_from_instance_metadata(config, options):
     return None
 
 
-def get_instance_az_id_metadata_url(config):
-    instance_az_id_url = INSTANCE_METADATA_SERVICE_AZ_ID_URL
-    if is_ecs_fargate_client(config):
-        # ECS-Fargate Metadata Endpoint must be used for ECS-Fargate clients.
-        logging.debug("ECS-Fargate client detected, use ECS-Fargate Metadata Endpoint")
-        try:
-            instance_az_id_url = (
-                os.getenv(ECS_FARGATE_TASK_METADATA_ENDPOINT_ENV)
-                + ECS_FARGATE_TASK_METADATA_ENDPOINT_URL_EXTENSION
-            )
-        except Exception as e:
-            logging.warning("Unable to parse ECS-Fargate Metadata Endpoint: %s", e)
-            instance_az_id_url = None
-    return instance_az_id_url
+def get_configured_az_id(config):
+    """The client's AZ ID set by the "az_id" config item, or None if it is unset."""
+    try:
+        return config.get(CONFIG_SECTION, "az_id") or None
+    except NoOptionError:
+        return None
+
+
+def get_client_az_id(config, options):
+    """
+    The AZ ID the client runs in, or None: the "azid" mount option, then the "az_id"
+    config item, then EC2 instance metadata. ECS Fargate tasks cannot reach instance
+    metadata, so it is not queried for them.
+    """
+    client_az_id = options.get("azid") or get_configured_az_id(config)
+    if client_az_id or is_ecs_fargate_client(config):
+        return client_az_id
+    try:
+        return request_instance_az_id(config)
+    except FallbackException:
+        return None
+
+
+def resolve_client_az_and_network_origin(config, options):
+    """
+    Resolve the AZ ID of the client, to ask for a colocated endpoint, and infer which
+    network the client connects from. Returns (az_id, network_origin_inferred), where
+    az_id is None when there is none to send, the client's region is unknown, or we
+    attempt to mount in a different region.
+
+    The client's AZ ID comes from the "azid" mount option, then the "az_id" config item,
+    for hosts without instance metadata, then instance metadata. It is only used when
+    the client runs in the region it mounts in, since AZ IDs are region scoped.
+
+    ECS Fargate tasks have no EC2 instance metadata, and their task metadata only has
+    the AZ name, which needs an EC2 API call to map to an AZ ID. Fargate clients only
+    use the mount option or the config item.
+    """
+    client_az_id = get_client_az_id(config, options)
+
+    # Only a client inside AWS has an AZ ID, so having one hints at where the client
+    # connects from.
+    network_origin_inferred = (
+        NETWORK_ORIGIN_AWS if client_az_id else NETWORK_ORIGIN_EXTERNAL
+    )
+
+    if not client_az_id:
+        return None, network_origin_inferred
+
+    client_region = get_client_region(config, options)
+    if not client_region:
+        logging.info("Unable to determine the region the client runs in")
+        return None, network_origin_inferred
+
+    # Without a configured region the mount targets the client's own region.
+    target_region = get_configured_region(config, options)
+    if target_region and client_region != target_region:
+        logging.info(
+            "Mounting a file system in %s from %s", target_region, client_region
+        )
+        return None, network_origin_inferred
+
+    return client_az_id, network_origin_inferred
+
+
+def configure_endpoint(config, options, fs_id):
+    """Set the mount up to reach the file system through an endpoint."""
+    if "tls" not in options or "iam" not in options:
+        fatal_error(
+            'Mounting through an endpoint requires the "tls" and "iam" mount options'
+        )
+
+    logging.info("Using endpoint mode to mount filesystem %s", fs_id)
+    options["endpoint_mode"] = CONNECTION_MODE_ENDPOINT
+
+    client_az, network_origin_inferred = resolve_client_az_and_network_origin(
+        config, options
+    )
+    # A client AZ ID in the file system's region is how we know the client runs in
+    # that region. Endpoints are only supported from inside the region.
+    if not client_az:
+        fatal_error(ENDPOINTS_OUTSIDE_REGION_ERROR)
+    options["client_az"] = client_az
+    MountContext().network_origin_inferred = network_origin_inferred
 
 
 def is_ecs_fargate_client(config):

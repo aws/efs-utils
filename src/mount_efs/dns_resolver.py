@@ -10,24 +10,35 @@ import logging
 import socket
 
 from efs_utils_common.cloudwatch import create_default_cloudwatchlog_agent_if_not_exist
-from efs_utils_common.config_utils import get_boolean_config_item_value
+from efs_utils_common.config_utils import (
+    get_boolean_config_item_value,
+    get_connection_mode,
+)
 from efs_utils_common.constants import (
     CONFIG_FILE,
     CONFIG_SECTION,
+    CONNECTION_MODE_AUTO,
+    CONNECTION_MODE_ENDPOINT,
     DEFAULT_FALLBACK_ENABLED,
     FALLBACK_TO_MOUNT_TARGET_IP_ADDRESS_ITEM,
+    FS_ARN_PREFIX,
     FS_ID_REGEX_PATTERN,
 )
 from efs_utils_common.context import MountContext
 from efs_utils_common.error_reporting import fatal_error
-from efs_utils_common.exceptions import FallbackException
+from efs_utils_common.exceptions import (
+    FallbackException,
+    MountTargetUnreachableException,
+)
 from efs_utils_common.metadata import (
-    get_az_from_instance_metadata,
+    configure_endpoint,
     get_az_id_from_instance_metadata,
     get_botocore_client,
     get_dns_name_suffix,
     get_mount_target_in_az,
+    get_target_az,
     get_target_region,
+    parse_fs_arn_device,
 )
 from efs_utils_common.network_utils import (
     dns_name_can_be_resolved,
@@ -36,19 +47,7 @@ from efs_utils_common.network_utils import (
 from efs_utils_common.process_utils import add_field_in_options
 
 
-def get_target_az(config, options):
-    if "az" in options:
-        return options.get("az")
-
-    try:
-        return get_az_from_instance_metadata(config)
-    except Exception as e:
-        logging.warning("Get AZ via metadata service call failed, %s", e)
-
-    return None
-
-
-def get_dns_name_and_fallback_mount_target_ip_address(config, fs_id, options):
+def get_dns_name(config, fs_id, options):
     def _validate_replacement_field_count(format_str, expected_ct):
         if format_str.count("{") != expected_ct or format_str.count("}") != expected_ct:
             raise ValueError(
@@ -61,7 +60,7 @@ def get_dns_name_and_fallback_mount_target_ip_address(config, fs_id, options):
             az_id = get_az_id_from_instance_metadata(config, options)
             region = get_target_region(config, options)
             dns_name_suffix = get_dns_name_suffix(config, region)
-            dns_name = "%s.%s.efs.%s.%s" % (az_id, fs_id, region, dns_name_suffix)
+            return "%s.%s.efs.%s.%s" % (az_id, fs_id, region, dns_name_suffix)
         except RuntimeError:
             err_msg = "Cannot retrieve AZ-ID from metadata service. This is required for the crossaccount mount option."
             fatal_error(err_msg)
@@ -99,7 +98,16 @@ def get_dns_name_and_fallback_mount_target_ip_address(config, fs_id, options):
         _validate_replacement_field_count(
             dns_name_format, expected_replacement_field_ct
         )
-        dns_name = dns_name_format.format(**format_args)
+        return dns_name_format.format(**format_args)
+
+
+def get_dns_name_and_fallback_mount_target_ip_address(config, fs_id, options):
+    dns_name = get_dns_name(config, fs_id, options)
+    connection_mode = get_connection_mode(config)
+
+    if connection_mode == CONNECTION_MODE_ENDPOINT:
+        configure_endpoint(config, options, fs_id)
+        return dns_name, None
 
     if "mounttargetip" in options:
         if "crossaccount" in options:
@@ -124,7 +132,8 @@ def get_dns_name_and_fallback_mount_target_ip_address(config, fs_id, options):
                 ip_address=ip_address, fallback_message=fallback_message
             )
 
-    if dns_name_can_be_resolved(dns_name):
+    resolved, dns_error = dns_name_can_be_resolved(dns_name)
+    if resolved:
         return dns_name, None
 
     logging.info(
@@ -132,6 +141,7 @@ def get_dns_name_and_fallback_mount_target_ip_address(config, fs_id, options):
         dns_name,
     )
 
+    unreachable_mount_target_ip_address = None
     try:
         fallback_mount_target_ip_address = get_fallback_mount_target_ip_address(
             config, options, fs_id, dns_name
@@ -142,10 +152,36 @@ def get_dns_name_and_fallback_mount_target_ip_address(config, fs_id, options):
             fs_id,
         )
         return dns_name, fallback_mount_target_ip_address
+    except MountTargetUnreachableException as e:
+        # A mount target exists but this client cannot reach it (e.g. it is in
+        # another VPC with no peering). That is the same situation as having no
+        # mount target, so an endpoint may still serve the mount below.
+        fallback_message = e.message
+        unreachable_mount_target_ip_address = e.ip_address
+        logging.info(
+            "Mount target ip address %s for file system %s cannot be connected to: %s",
+            e.ip_address,
+            fs_id,
+            e.message,
+        )
     except FallbackException as e:
         fallback_message = e.message
+        logging.info("Failed to resolve %s", dns_name)
 
-    throw_dns_resolve_failure_with_fallback_message(dns_name, fallback_message)
+    if (
+        dns_error == socket.EAI_NONAME
+        and connection_mode == CONNECTION_MODE_AUTO
+        and "tls" in options
+        and "iam" in options
+    ):
+        configure_endpoint(config, options, fs_id)
+        return dns_name, None
+    elif unreachable_mount_target_ip_address:
+        throw_ip_address_connect_failure_with_fallback_message(
+            dns_name, unreachable_mount_target_ip_address, fallback_message
+        )
+    else:
+        throw_dns_resolve_failure_with_fallback_message(dns_name, fallback_message)
 
 
 def get_fallback_mount_target_ip_address(config, options, fs_id, dns_name):
@@ -174,9 +210,7 @@ def get_fallback_mount_target_ip_address(config, options, fs_id, dns_name):
         )
         return mount_target_ip_address
     except FallbackException as e:
-        throw_ip_address_connect_failure_with_fallback_message(
-            dns_name, mount_target_ip_address, e.message
-        )
+        raise MountTargetUnreachableException(mount_target_ip_address, e.message)
 
 
 def check_if_fall_back_to_mount_target_ip_address_is_enabled(config):
@@ -189,8 +223,6 @@ def check_if_fall_back_to_mount_target_ip_address_is_enabled(config):
 
 
 def get_fallback_mount_target_ip_address_helper(config, options, fs_id):
-    az_name = get_target_az(config, options)
-
     ec2_client = get_botocore_client(config, "ec2", options)
     efs_client = get_botocore_client(config, "efs", options)
 
@@ -198,6 +230,8 @@ def get_fallback_mount_target_ip_address_helper(config, options, fs_id):
         raise FallbackException(
             "Failed to import necessary dependency botocore, please install botocore first."
         )
+
+    az_name = get_target_az(config, options)
 
     mount_target = get_mount_target_in_az(efs_client, ec2_client, fs_id, az_name)
 
@@ -245,6 +279,11 @@ def throw_ip_address_connect_failure_with_fallback_message(
 def match_device(config, device, options):
     context = MountContext()
     """Return the EFS id, the remote path, and the az to mount"""
+
+    # Check for ARN before splitting on ':' (ARNs contain multiple colons)
+    if device.startswith(FS_ARN_PREFIX):
+        fs_id, path = parse_fs_arn_device(device, options)
+        return fs_id, path, None
 
     try:
         remote, path = device.split(":", 1)
@@ -297,7 +336,7 @@ def match_device(config, device, options):
                     % (hostname, remote, options["az"], az)
                 )
 
-            expected_dns_name, _ = get_dns_name_and_fallback_mount_target_ip_address(
+            expected_dns_name = get_dns_name(
                 config, fs_id, add_field_in_options(options, "az", az)
             )
 

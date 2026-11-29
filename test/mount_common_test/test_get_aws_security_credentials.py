@@ -474,7 +474,7 @@ def test_botocore_credentials_helper_ignores_non_datetime_expiry(mocker):
 
 
 def test_is_valid_credentials_expiration():
-    # Whole-second ISO-8601 (the format every credential source and STS use) is accepted; absent,
+    # Whole-second ISO-8601 (every source's format once STS epochs are normalized) is accepted; absent,
     # non-ISO, fractional-second, and epoch values are rejected so callers do not persist a value
     # the watchdog cannot parse.
     assert (
@@ -758,6 +758,63 @@ def test_get_aws_security_credentials_from_webidentity_carries_expiration(mocker
         is_fatal=False,
     )
     assert credentials["Expiration"] is None
+
+
+def test_get_aws_security_credentials_from_webidentity_normalizes_epoch_expiration(
+    mocker,
+):
+    # STS JSON returns Expiration as epoch seconds; value captured from a real response.
+    config = get_fake_config_with_dns_suffix("amazonaws.com")
+    mocker.patch("builtins.open", mocker.mock_open(read_data="FAKE_WEB_IDENTITY_JWT"))
+    response = _well_formed_webidentity_response()
+    response["AssumeRoleWithWebIdentityResponse"]["AssumeRoleWithWebIdentityResult"][
+        "Credentials"
+    ]["Expiration"] = 1794443502.0
+    mocker.patch(
+        "efs_utils_common.aws_credentials.url_request_helper", return_value=response
+    )
+
+    credentials, _ = aws_credentials.get_aws_security_credentials_from_webidentity(
+        config,
+        WEB_IDENTITY_ROLE_ARN,
+        WEB_IDENTITY_TOKEN_FILE,
+        "us-east-1",
+        is_fatal=False,
+    )
+
+    assert credentials["Expiration"] == "2026-11-12T00:31:42Z"
+    assert aws_credentials.is_valid_credentials_expiration(credentials["Expiration"])
+
+
+@pytest.mark.parametrize(
+    "expiration, expected",
+    [
+        (1794443502.0, "2026-11-12T00:31:42Z"),
+        (1794443502, "2026-11-12T00:31:42Z"),
+        (1794443502.9, "2026-11-12T00:31:42Z"),
+        ("2026-11-12T00:31:42Z", "2026-11-12T00:31:42Z"),
+        (None, None),
+        (True, True),
+        (1e20, None),
+    ],
+)
+def test_normalize_sts_credentials_expiration(expiration, expected):
+    assert aws_credentials.normalize_sts_credentials_expiration(expiration) == expected
+
+
+def test_normalize_sts_credentials_expiration_warns_on_conversion_failure(caplog):
+    with caplog.at_level(logging.WARNING):
+        assert aws_credentials.normalize_sts_credentials_expiration(1e20) is None
+
+    assert len(caplog.records) == 1
+    assert 'Could not convert STS credential expiration "1e+20"' in caplog.text
+
+
+def test_normalize_sts_credentials_expiration_converts_without_warning(caplog):
+    with caplog.at_level(logging.WARNING):
+        aws_credentials.normalize_sts_credentials_expiration(1794443502.0)
+
+    assert caplog.records == []
 
 
 def test_get_aws_security_credentials_from_webidentity_real_is_fatal_failure(

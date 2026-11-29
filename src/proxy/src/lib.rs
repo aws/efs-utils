@@ -29,6 +29,11 @@ pub mod connection_task;
 pub mod connections;
 pub mod controller;
 pub mod domain;
+#[cfg(feature = "endpoint")]
+mod endpoint;
+#[cfg(not(feature = "endpoint"))]
+#[path = "endpoint/disabled.rs"]
+mod endpoint;
 pub mod inherited_listener;
 pub mod log_encoder;
 pub mod logger;

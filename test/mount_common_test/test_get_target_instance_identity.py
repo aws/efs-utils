@@ -268,6 +268,29 @@ def test_get_target_region_from_config_variable(mocker):
     assert TARGET_REGION == metadata.get_target_region(config, {})
 
 
+def test_get_configured_region_unset(monkeypatch):
+    monkeypatch.delenv("AWS_REGION", raising=False)
+    monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
+
+    assert (
+        metadata.get_configured_region(get_config(DEFAULT_DNS_NAME_FORMAT), {}) is None
+    )
+
+
+def test_get_configured_region_does_not_use_instance_metadata(mocker, monkeypatch):
+    """Falling back to the client's own region would defeat comparing against it."""
+    monkeypatch.delenv("AWS_REGION", raising=False)
+    monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
+    mocker.patch(
+        "efs_utils_common.metadata.get_region_from_instance_metadata",
+        return_value=TARGET_REGION,
+    )
+
+    assert (
+        metadata.get_configured_region(get_config(DEFAULT_DNS_NAME_FORMAT), {}) is None
+    )
+
+
 def _test_get_target_region_from_dns_format(mocker, config):
     mocker.patch(
         "efs_utils_common.metadata.get_aws_ec2_metadata_token", return_value=None
