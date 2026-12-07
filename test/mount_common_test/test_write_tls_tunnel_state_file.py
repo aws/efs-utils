@@ -234,6 +234,19 @@ def test_write_tunnel_state_file_records_writer(tmpdir):
     assert os.listdir(state_file_dir) == [state_file]
 
 
+def test_write_tunnel_state_file_records_the_tls_port(tmpdir):
+    state_file_dir = str(tmpdir)
+
+    state_file = proxy.write_tunnel_state_file(
+        FS_ID, "/home/user/foo/mount", PORT, -1, COMMAND, FILES, state_file_dir
+    )
+
+    with open(os.path.join(state_file_dir, state_file)) as f:
+        state = json.load(f)
+    # The watchdog reads the port from here rather than from the file name.
+    assert PORT == state["tls_port"]
+
+
 def test_get_process_start_time_of_missing_pid_is_none():
     assert proxy.get_process_start_time(2**22 + 1) is None
 

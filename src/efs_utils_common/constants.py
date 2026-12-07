@@ -11,7 +11,7 @@ import os
 import pwd
 import re
 
-VERSION = "4.0.0"
+VERSION = "4.0.1"
 
 AMAZON_LINUX_2_RELEASE_ID = "Amazon Linux release 2 (Karoo)"
 AMAZON_LINUX_2_PRETTY_NAME = "Amazon Linux 2"
@@ -183,6 +183,18 @@ EFS_PROXY_TLS_OPTION = "--tls"
 EFS_PROXY_NO_READ_BYPASS_OPTION = "--no-direct-s3-read"
 EFS_PROXY_WORKER_THREADS_OPTION = "--worker-threads"
 EFS_PROXY_LISTEN_FD_OPTION = "--listen-fd"
+
+# Unix socket in STATE_FILE_DIR on which the watchdog receives each efs-proxy mount's
+# listening socket, so it can keep the mount's loopback port bound while the proxy is down.
+# The watchdog keeps its own copy of this name.
+LISTEN_SOCKET_HANDOFF_NAME = "watchdog-listen-sockets.sock"
+# How long mount.efs waits for the watchdog to open that socket, when mount.efs has just
+# started the watchdog. Otherwise it tries once.
+LISTEN_SOCKET_HANDOFF_WAIT_SEC = 1.0
+# Bounds a connect or send to a watchdog that does not read.
+LISTEN_SOCKET_HANDOFF_CONNECT_TIMEOUT_SEC = 1.0
+# The watchdog's section of the config file.
+WATCHDOG_CONFIG_SECTION = "mount-watchdog"
 
 # Optional [mount] item selecting how many Tokio worker threads each efs-proxy
 # process starts. Left unset, efs-proxy keeps its own default of one worker per

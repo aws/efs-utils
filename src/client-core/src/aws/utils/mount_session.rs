@@ -2,8 +2,12 @@ use aws_credential_types::provider::ProvideCredentials;
 use aws_sigv4::http_request::{sign, SignableBody, SignableRequest, SigningSettings};
 use aws_sigv4::sign::v4::SigningParams;
 use aws_smithy_runtime_api::client::identity::Identity;
-use hyper::{Body, Client, Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Bytes;
+use hyper::{Method, Request, Response, StatusCode};
 use hyper_rustls::HttpsConnectorBuilder;
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::TokioExecutor;
 use log::{debug, info, warn};
 use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
 use serde::{Deserialize, Serialize};
@@ -421,7 +425,7 @@ async fn send_signed_request(
         .method(Method::POST)
         .uri(url)
         .header("Content-Type", "application/json")
-        .body(Body::from(body.to_vec()))
+        .body(Full::new(Bytes::from(body.to_vec())))
         .map_err(|e| CreateMountSessionError::Http(e.to_string()))?;
 
     // Sign with SigV4
@@ -453,30 +457,48 @@ async fn send_signed_request(
         .into_parts();
 
     // Apply signing headers to the request
-    signing_instructions.apply_to_request_http0x(&mut request);
+    signing_instructions.apply_to_request_http1x(&mut request);
 
     // Send HTTPS request
     let https = HttpsConnectorBuilder::new()
         .with_native_roots()
+        .map_err(|e| CreateMountSessionError::Http(e.to_string()))?
         .https_only()
         .enable_http1()
         .build();
-    let client = Client::builder().build(https);
+    let client = Client::builder(TokioExecutor::new()).build(https);
 
     let response = tokio::time::timeout(Duration::from_secs(5), client.request(request))
         .await
         .map_err(|e| CreateMountSessionError::Http(e.to_string()))?
         .map_err(|e| CreateMountSessionError::Http(e.to_string()))?;
 
+    read_mount_session_response(response).await
+}
+
+/// Turns a CreateMountSession HTTP response into the parsed response or an error. The
+/// error type travels in a header and the body is needed by both branches, so both are
+/// taken before the status decides which branch runs. Generic over the body so it can be
+/// read without a connection.
+async fn read_mount_session_response<B>(
+    response: Response<B>,
+) -> Result<CreateMountSessionResponse, CreateMountSessionError>
+where
+    B: hyper::body::Body,
+    B::Error: fmt::Display,
+{
     let status = response.status();
     let error_type = response
         .headers()
         .get("x-amzn-errortype")
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
-    let response_bytes = hyper::body::to_bytes(response.into_body())
+    let response_bytes = response
+        .into_body()
+        .collect()
         .await
-        .map_err(|e| CreateMountSessionError::Http(e.to_string()))?;
+        .map_err(|e| CreateMountSessionError::Http(e.to_string()))?
+        .to_bytes();
 
     // The success body carries mount tokens (credential material), so it is
     // never logged; error bodies (non-200) are token-free and surface below.
@@ -545,6 +567,89 @@ fn error_name(error_type: Option<&str>) -> Option<&str> {
 mod tests {
     use super::*;
     use crate::aws::sni::tests::token_with_id;
+
+    const SUCCESS_BODY: &str = r#"{
+        "FileSystemId": "fs-12341234",
+        "Endpoints": [
+            {
+                "AvailabilityZoneId": "use1-az1",
+                "Ipv4Address": "10.0.0.1",
+                "Port": 2049,
+                "MountToken": "mount-token",
+                "IssuedAt": 1700000000.0
+            }
+        ]
+    }"#;
+
+    fn response_with(status: u16, error_type: Option<&str>, body: &str) -> Response<Full<Bytes>> {
+        let mut builder = Response::builder().status(status);
+        if let Some(error_type) = error_type {
+            builder = builder.header("x-amzn-errortype", error_type);
+        }
+        builder
+            .body(Full::new(Bytes::from(body.to_owned())))
+            .unwrap()
+    }
+
+    /// A 200 body is collected and parsed; the mount token reaches the caller.
+    #[tokio::test]
+    async fn test_read_response_parses_success_body() {
+        let response = read_mount_session_response(response_with(200, None, SUCCESS_BODY))
+            .await
+            .expect("a 200 with a well-formed body should parse");
+
+        assert_eq!(response.file_system_id, "fs-12341234");
+        assert_eq!(response.endpoints.len(), 1);
+        assert_eq!(response.endpoints[0].mount_token, "mount-token");
+        assert_eq!(response.endpoints[0].port, 2049);
+    }
+
+    /// A 403 carrying a CMS error type fails the mount rather than being retried, and the
+    /// body is carried into the error so the operator sees what the service said.
+    #[tokio::test]
+    async fn test_read_response_maps_403_with_error_type_to_access_denied() {
+        let error = read_mount_session_response(response_with(
+            403,
+            Some("AccessDeniedException:http://example.com/doc/"),
+            "not authorized",
+        ))
+        .await
+        .expect_err("a 403 with an error type should not succeed");
+
+        match error {
+            CreateMountSessionError::AccessDenied(body) => assert_eq!(body, "not authorized"),
+            other => panic!("expected AccessDenied, got {other:?}"),
+        }
+    }
+
+    /// A 500 is retryable, so it maps to ApiError carrying the status and body.
+    #[tokio::test]
+    async fn test_read_response_maps_500_to_api_error() {
+        let error = read_mount_session_response(response_with(500, None, "internal error"))
+            .await
+            .expect_err("a 500 should not succeed");
+
+        match error {
+            CreateMountSessionError::ApiError { status, body } => {
+                assert_eq!(status, 500);
+                assert_eq!(body, "internal error");
+            }
+            other => panic!("expected ApiError, got {other:?}"),
+        }
+    }
+
+    /// A 200 whose body is not the expected shape is a parse failure, not a success.
+    #[tokio::test]
+    async fn test_read_response_maps_malformed_success_body_to_parse_error() {
+        let error = read_mount_session_response(response_with(200, None, "{\"Unexpected\": 1}"))
+            .await
+            .expect_err("a 200 with the wrong body shape should not succeed");
+
+        assert!(
+            matches!(error, CreateMountSessionError::Parse(_)),
+            "expected Parse, got {error:?}"
+        );
+    }
 
     /// `MountSessionRequest::from_proxy_config` maps efs-utils config onto the
     /// request, preferring the ARN so cross-account mounts carry the owner.

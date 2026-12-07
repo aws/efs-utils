@@ -564,7 +564,9 @@ impl<S: ProxyStream> Controller<S> {
                     let fs_id = self.proxy_config.nested_config.fs_id.clone();
                     self.emit_nfs_reachability(true, &fs_id).await;
                 }
-                _ = self.status_reporter.await_report_request() => {
+                // A closed request channel means no requester is left (the proxy is shutting
+                // down), so it disables this branch instead of being answered.
+                Ok(()) = self.status_reporter.await_report_request() => {
                     let report = status_reporter::Report {
                         proxy_id: state.proxy_id,
                         partition_id: state.partition_id,
@@ -969,6 +971,60 @@ mod tests {
         tokio::time::resume();
 
         let proxy = handle.await.unwrap();
+        let _ = proxy.shutdown().await;
+    }
+
+    // make_test_controller drops the StatusRequester, as main() does on SIGTERM.
+    #[tokio::test]
+    async fn test_status_loop_ends_cleanly_after_requester_dropped() {
+        let mut controller = make_test_controller(
+            Arc::new(MockCloudWatchClient::new()),
+            METRICS_EMISSION_PERIOD,
+        )
+        .await;
+        let proxy_config = controller.proxy_config.clone();
+
+        let (nfs_client, _nfs_server) = create_tcp_pair().await;
+        let (_efs_client, efs_server) = create_tcp_pair().await;
+        let (events_tx, mut events_rx) = mpsc::channel(1024);
+        let token = CancellationToken::new();
+        let (shutdown, _waiter) = ShutdownHandle::new(token.clone());
+
+        let mut proxy = ProxyBuilder::<TcpStream>::build_proxy(
+            nfs_client,
+            vec![efs_server],
+            events_tx.clone(),
+            shutdown.clone(),
+            proxy_config,
+            ChannelInitConfig::default(),
+            None,
+        )
+        .await;
+        let mut state = IncarnationState::new(ProxyIdentifier::new(), None, events_tx, 1);
+
+        let handle = tokio::spawn(async move {
+            controller
+                .run_proxy_status_loop(
+                    &mut proxy,
+                    &mut state,
+                    &mut events_rx,
+                    shutdown,
+                    METRICS_EMISSION_PERIOD,
+                )
+                .await;
+            proxy
+        });
+
+        // Give the loop a chance to see the closed request channel before the cancel.
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        token.cancel();
+
+        let proxy = tokio::time::timeout(Duration::from_secs(10), handle)
+            .await
+            .expect("status loop did not end after the cancel")
+            .expect("status loop panicked");
         let _ = proxy.shutdown().await;
     }
 

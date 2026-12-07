@@ -6,6 +6,10 @@
 # the License.
 #
 
+from unittest.mock import MagicMock
+
+import pytest
+
 import watchdog
 
 from .. import utils
@@ -67,6 +71,7 @@ def test_main_enabled_runs_startup_then_one_poll_iteration(mocker):
         "watchdog.clean_up_certificate_lock_file",
         side_effect=recorder("clean_up_certificate_lock_file"),
     )
+    create_dir_mock = mocker.patch("watchdog.create_required_directory")
     check_efs_mounts_mock = mocker.patch(
         "watchdog.check_efs_mounts", side_effect=recorder("check_efs_mounts")
     )
@@ -110,8 +115,43 @@ def test_main_enabled_runs_startup_then_one_poll_iteration(mocker):
     utils.assert_called_once(check_efs_mounts_mock)
     utils.assert_called_once(check_child_procs_mock)
     utils.assert_called_once(sleep_mock)
+    # The state file directory is created at startup, before the handoff socket is opened.
+    create_dir_mock.assert_called_once_with(config, watchdog.STATE_FILE_DIR)
     # read_config is called once at startup and once per loop iteration.
     utils.assert_called_n_times(read_config_mock, 2)
+
+
+def test_main_opens_the_listening_socket_handoff_once_it_can(mocker):
+    """The state file directory may not exist when the watchdog starts at boot, so the
+    handoff is opened on a later poll."""
+    mocker.patch("watchdog.parse_arguments")
+    mocker.patch("watchdog.assert_root")
+    mocker.patch("watchdog.read_config", return_value=_get_config(enabled=True))
+    mocker.patch("watchdog.bootstrap_logging")
+    mocker.patch("watchdog.clean_up_previous_tunnel_pids")
+    mocker.patch("watchdog.clean_up_certificate_lock_file")
+    mocker.patch("watchdog.create_required_directory")
+    mocker.patch("watchdog.reconcile_orphaned_temp_state_files")
+    mocker.patch("watchdog.check_efs_mounts")
+    mocker.patch("watchdog.check_child_procs")
+    server = MagicMock()
+    open_mock = mocker.patch(
+        "watchdog.open_listen_socket_handoff", side_effect=[None, None, server]
+    )
+    mocker.patch("watchdog.is_listen_socket_handoff_current", return_value=True)
+    receive_mock = mocker.patch("watchdog.receive_handed_off_listen_sockets")
+    mocker.patch("time.sleep", side_effect=[None, None, InterruptedError("stop")])
+
+    with pytest.raises(InterruptedError):
+        watchdog.main()
+
+    # At startup, then on the first two polls; the third poll reuses the open socket.
+    assert 3 == open_mock.call_count
+    # Only the attempt at startup warns; the retries do not repeat the warning every poll.
+    assert [{}, {"log_failure": False}, {"log_failure": False}] == [
+        c.kwargs for c in open_mock.call_args_list
+    ]
+    assert [None, server, server] == [c.args[0] for c in receive_mock.call_args_list]
 
 
 def test_main_disabled_returns_without_entering_poll_loop(mocker):
@@ -137,3 +177,26 @@ def test_main_disabled_returns_without_entering_poll_loop(mocker):
     utils.assert_not_called(check_efs_mounts_mock)
     utils.assert_not_called(check_child_procs_mock)
     utils.assert_not_called(sleep_mock)
+
+
+def test_main_goes_on_if_the_state_file_directory_cannot_be_created(mocker):
+    mocker.patch("watchdog.parse_arguments")
+    mocker.patch("watchdog.assert_root")
+    mocker.patch("watchdog.read_config", return_value=_get_config(enabled=True))
+    mocker.patch("watchdog.bootstrap_logging")
+    mocker.patch("watchdog.clean_up_previous_tunnel_pids")
+    mocker.patch("watchdog.clean_up_certificate_lock_file")
+    mocker.patch(
+        "watchdog.create_required_directory", side_effect=PermissionError("denied")
+    )
+    mocker.patch("watchdog.open_listen_socket_handoff", return_value=None)
+    mocker.patch("watchdog.reopen_listen_socket_handoff_if_needed", return_value=None)
+    mocker.patch("watchdog.reconcile_orphaned_temp_state_files")
+    check_efs_mounts_mock = mocker.patch("watchdog.check_efs_mounts")
+    mocker.patch("watchdog.check_child_procs")
+    mocker.patch("time.sleep", side_effect=InterruptedError("stop"))
+
+    with pytest.raises(InterruptedError):
+        watchdog.main()
+
+    utils.assert_called_once(check_efs_mounts_mock)

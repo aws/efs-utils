@@ -306,3 +306,26 @@ def test_find_tls_port_does_not_resolve_localhost(mocker, tmpdir):
     proxy.find_tls_port_in_range_and_get_bind_sock([20049], str(tmpdir))
 
     sock.bind.assert_called_once_with(("127.0.0.1", 20049))
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="SO_REUSEPORT is Linux only")
+def test_find_tls_port_socket_does_not_share_its_port(tmpdir):
+    (port,) = _free_ports(1)
+
+    tls_port_sock = proxy.find_tls_port_in_range_and_get_bind_sock([port], str(tmpdir))
+    try:
+        assert 0 == tls_port_sock.getsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT)
+        tls_port_sock.listen(8)
+
+        # No socket can share the port, not even one of the same user asking to.
+        for option in (None, socket.SO_REUSEADDR, socket.SO_REUSEPORT):
+            other = socket.socket()
+            try:
+                if option is not None:
+                    other.setsockopt(socket.SOL_SOCKET, option, 1)
+                with pytest.raises(OSError):
+                    other.bind(("127.0.0.1", port))
+            finally:
+                other.close()
+    finally:
+        tls_port_sock.close()

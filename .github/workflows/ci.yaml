@@ -117,8 +117,6 @@ jobs:
             apt-get -y install binutils git rustc cargo pkg-config libssl-dev gettext cmake gcc-10 g++-10
             update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-10 100
             update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-10 100
-          elif grep -q 'trixie' /etc/os-release 2>/dev/null; then
-            apt-get -y install binutils git rustc cargo pkg-config libssl-dev gettext cmake gcc-13 g++-13
           else
             apt-get -y install binutils git rustc cargo pkg-config libssl-dev gettext cmake gcc g++
           fi
@@ -132,15 +130,17 @@ jobs:
         run: |
           . "$HOME/.cargo/env"
           export PATH=$PATH:/usr/local/go/bin
-          if grep -q 'trixie' /etc/os-release 2>/dev/null; then
-            export CC=gcc-13
-            export CXX=g++-13
-          fi
           rustc --version
           cargo --version
           go version
           cmake --version
-          ./build-deb.sh
+          if grep -q 'trixie' /etc/os-release 2>/dev/null; then
+            # Variables on the make command line reach build-deb.sh's cargo in MAKEFLAGS, which fails
+            # the build on GNU make 4.4 and later (Debian 13 has 4.4.1) unless cargo runs without it.
+            make deb CC=gcc CXX=g++
+          else
+            ./build-deb.sh
+          fi
       - name: Install package
         run: |
           apt-get update

@@ -11,6 +11,7 @@ import logging
 import os
 import random
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -51,6 +52,9 @@ from efs_utils_common.constants import (
     EFS_PROXY_WORKER_THREADS_ITEM,
     EFS_PROXY_WORKER_THREADS_OPTION,
     EFS_SERVICE_NAME,
+    LISTEN_SOCKET_HANDOFF_CONNECT_TIMEOUT_SEC,
+    LISTEN_SOCKET_HANDOFF_NAME,
+    LISTEN_SOCKET_HANDOFF_WAIT_SEC,
     LOG_DIR,
     MOUNT_TYPE_S3FILES,
     NETWORK_ORIGIN_AWS,
@@ -62,6 +66,7 @@ from efs_utils_common.constants import (
     STATE_FILE_DIR,
     USE_FIPS_ENDPOINT_STATE_KEY,
     VERSION,
+    WATCHDOG_CONFIG_SECTION,
     WATCHDOG_SERVICE,
     WATCHDOG_SERVICE_PLIST_PATH,
 )
@@ -648,6 +653,8 @@ def write_tunnel_state_file(
         "files": files,
         "mount_time": time.time(),
         "mountpoint": mountpoint,
+        # The watchdog holds the tunnel's listening socket by this port.
+        "tls_port": tls_port,
         "service_type": context.service,
         # Lets the watchdog tell a mount still in progress from one whose
         # mount helper died before renaming this file.
@@ -757,6 +764,12 @@ def test_tunnel_process(tunnel_proc, fs_id):
 # heavily loaded host.
 TUNNEL_LISTEN_TIMEOUT_SEC = 30
 
+# The interval between checks for the tunnel's listener starts short and doubles up to
+# DEFAULT_TIMEOUT. mount.efs binds the port and efs-proxy calls listen() a few
+# milliseconds after it starts, so the first check usually runs before the listener
+# exists and a short first interval saves most of a DEFAULT_TIMEOUT on every mount.
+TUNNEL_LISTEN_INITIAL_POLL_INTERVAL_SEC = 0.002
+
 
 # How long to keep checking a tunnel whose listener cannot be read from procfs before
 # relying on the connect check. A refused read is ambiguous, so this gives a tunnel that
@@ -807,6 +820,7 @@ def wait_for_tunnel_to_listen(tunnel_proc, fs_id, options):
     """
     tls_port = int(options["tlsport"])
     deadline = time.monotonic() + TUNNEL_LISTEN_TIMEOUT_SEC
+    poll_interval = TUNNEL_LISTEN_INITIAL_POLL_INTERVAL_SEC
     while True:
         # Fatal, before mount.nfs4 has run, if the tunnel has already exited.
         test_tunnel_process(tunnel_proc, fs_id)
@@ -868,7 +882,8 @@ def wait_for_tunnel_to_listen(tunnel_proc, fs_id, options):
             )
             return
 
-        time.sleep(DEFAULT_TIMEOUT)
+        time.sleep(poll_interval)
+        poll_interval = min(poll_interval * 2, DEFAULT_TIMEOUT)
 
 
 def poll_tunnel_process(tunnel_proc, fs_id, mount_completed):
@@ -900,6 +915,7 @@ def get_init_system(comm_file="/proc/1/comm"):
 
 
 def start_watchdog(init_system):
+    """Start the watchdog if it is not running. Return whether this call started it."""
     if init_system == "init":
         proc = subprocess.Popen(
             ["/sbin/status", WATCHDOG_SERVICE],
@@ -915,6 +931,7 @@ def start_watchdog(init_system):
                 stderr=subprocess.DEVNULL,
                 close_fds=True,
             )
+            return True
         elif "start" in str(status):
             logging.debug("%s is already running", WATCHDOG_SERVICE)
 
@@ -929,6 +946,7 @@ def start_watchdog(init_system):
                 stderr=subprocess.DEVNULL,
                 close_fds=True,
             )
+            return True
         else:
             logging.debug("%s is already running", WATCHDOG_SERVICE)
 
@@ -970,6 +988,8 @@ def start_watchdog(init_system):
         )
         sys.stderr.write("%s\n" % error_message)
         logging.warning(error_message)
+
+    return False
 
 
 # Example of a localhost bind sock: sock.bind(('localhost',12345))
@@ -1039,6 +1059,75 @@ def get_efs_proxy_worker_threads(config):
     return worker_threads
 
 
+def get_peer_uid(conn):
+    """Return the user id of the process at the other end of a Unix socket."""
+    creds = conn.getsockopt(
+        socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")
+    )
+    return struct.unpack("3i", creds)[1]
+
+
+def hand_listen_socket_to_watchdog(listen_sock, state_file, state_file_dir, wait_sec=0):
+    """
+    Send the watchdog a reference to the mount's listening socket, so it can keep the
+    mount's loopback port bound if efs-proxy exits, and give the same socket to the proxy
+    it restarts. Returns whether the watchdog has the socket.
+
+    Best effort: without it, the watchdog binds the port itself at the proxy's first restart.
+    The watchdog is only trusted if it runs as root. It is tried once, unless `wait_sec` is
+    set, for a watchdog that has just been started and may not have opened its socket yet.
+    """
+    if sys.platform != "linux":
+        return False
+    path = os.path.join(state_file_dir, LISTEN_SOCKET_HANDOFF_NAME)
+    deadline = time.monotonic() + wait_sec
+    while True:
+        conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            conn.settimeout(LISTEN_SOCKET_HANDOFF_CONNECT_TIMEOUT_SEC)
+            conn.connect(path)
+            if get_peer_uid(conn) != 0:
+                logging.warning(
+                    "Not handing the listening socket to %s, which is not owned by root",
+                    path,
+                )
+                return False
+            conn.sendmsg(
+                [state_file.encode("utf-8")],
+                [
+                    (
+                        socket.SOL_SOCKET,
+                        socket.SCM_RIGHTS,
+                        struct.pack("i", listen_sock.fileno()),
+                    )
+                ],
+            )
+            logging.debug(
+                "Handed the listening socket of %s to the watchdog", state_file
+            )
+            return True
+        except (FileNotFoundError, ConnectionRefusedError) as e:
+            # With wait_sec, the watchdog was just started and may not have opened it yet.
+            if time.monotonic() >= deadline:
+                logging.info(
+                    "Watchdog is not receiving listening sockets (%s); the port of %s is "
+                    "protected from the proxy's first restart",
+                    e,
+                    state_file,
+                )
+                return False
+        except OSError as e:
+            logging.info(
+                "Cannot hand the listening socket of %s to the watchdog: %s",
+                state_file,
+                e,
+            )
+            return False
+        finally:
+            conn.close()
+        time.sleep(0.1)
+
+
 def start_tunnel_process(tunnel_args, efs_proxy_enabled, listen_sock=None):
     """
     Start efs-proxy or stunnel with `tunnel_args`.
@@ -1046,8 +1135,8 @@ def start_tunnel_process(tunnel_args, efs_proxy_enabled, listen_sock=None):
     With `listen_sock`, a socket bound to the proxy's listen port, the socket is passed to
     efs-proxy as an inherited file descriptor named by --listen-fd, and this process's copy is
     closed once efs-proxy has started. The flag is added here only: `tunnel_args` is also the
-    command saved in the state file, which the watchdog runs to restart a dead proxy, and a
-    restarted proxy has no socket to inherit, so it binds the port itself.
+    command saved in the state file, which the watchdog runs to restart a dead proxy, and the
+    watchdog adds the flag for its own socket when it does.
     """
     popen_args = list(tunnel_args)
     pass_fds = ()
@@ -1208,7 +1297,7 @@ def bootstrap_proxy(
         if not os.path.exists(state_file_dir):
             create_required_directory(config, state_file_dir)
 
-        start_watchdog(init_system)
+        watchdog_started = start_watchdog(init_system)
 
         verify_level = (
             int(options.get("verify", DEFAULT_STUNNEL_VERIFY_LEVEL))
@@ -1272,6 +1361,21 @@ def bootstrap_proxy(
         raise
 
     if efs_proxy_enabled:
+        if "netns" not in options and get_boolean_config_item_value(
+            config,
+            WATCHDOG_CONFIG_SECTION,
+            "enabled",
+            default_value=True,
+            emit_warning_message=False,
+        ):
+            # The watchdog keeps its own reference to the socket, so the port stays bound
+            # after efs-proxy exits too, until the watchdog restarts the proxy on it.
+            hand_listen_socket_to_watchdog(
+                proxy_listen_sock,
+                temp_tls_state_file[1:],
+                state_file_dir,
+                wait_sec=LISTEN_SOCKET_HANDOFF_WAIT_SEC if watchdog_started else 0,
+            )
         # Hand the bound socket to efs-proxy, so the port stays bound from the moment it was
         # chosen until efs-proxy exits and no other process can take it in between.
         tunnel_proc = start_tunnel_process(

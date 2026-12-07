@@ -35,6 +35,7 @@ mod endpoint;
 #[path = "endpoint/disabled.rs"]
 mod endpoint;
 pub mod inherited_listener;
+pub mod listen_socket_handoff;
 pub mod log_encoder;
 pub mod logger;
 pub mod nfs;
@@ -51,5 +52,6 @@ pub mod rpc;
 pub mod shutdown;
 pub mod status_reporter;
 pub mod test_utils;
+pub mod thp;
 pub mod tls;
 pub mod util;
