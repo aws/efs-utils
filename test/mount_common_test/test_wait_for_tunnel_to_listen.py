@@ -482,6 +482,29 @@ def test_tunnel_listen_timeout():
     assert 30 == proxy.TUNNEL_LISTEN_TIMEOUT_SEC
 
 
+def test_wait_for_tunnel_to_listen_poll_interval_doubles_up_to_default_timeout(mocker):
+    mocker.patch(
+        "efs_utils_common.proxy.process_listens_on_port",
+        side_effect=[False] * 8 + [True],
+    )
+    sleep_mock = mocker.patch("efs_utils_common.proxy.time.sleep")
+    mocker.patch("efs_utils_common.proxy.test_tlsport")
+
+    proxy.wait_for_tunnel_to_listen(_tunnel_mock(), FS_ID, {"tlsport": 20049})
+
+    intervals = [c.args[0] for c in sleep_mock.call_args_list]
+    assert intervals == [0.002, 0.004, 0.008, 0.016, 0.032, 0.05, 0.05, 0.05]
+
+
+def test_wait_for_tunnel_to_listen_returns_at_once_when_already_listening(mocker):
+    mocker.patch("efs_utils_common.proxy.process_listens_on_port", return_value=True)
+    sleep_mock = mocker.patch("efs_utils_common.proxy.time.sleep")
+
+    proxy.wait_for_tunnel_to_listen(_tunnel_mock(), FS_ID, {"tlsport": 20049})
+
+    utils.assert_not_called(sleep_mock)
+
+
 @needs_procfs
 def test_wait_for_tunnel_to_listen_rejects_port_held_by_other_process(mocker, capsys):
     """

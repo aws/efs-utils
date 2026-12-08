@@ -3,7 +3,7 @@
 name = "efs-proxy"
 edition = "2021"
 # The version of efs-proxy is tied to efs-utils.
-version = "4.0.0"
+version = "4.0.1"
 publish = false
 license = "MIT"
 
@@ -78,7 +78,9 @@ libc = "0.2"
 log4rs = { version = "1.2.0", features = ["rolling_file_appender", "compound_policy", "size_trigger", "fixed_window_roller"]}
 lru = { version = "0.18", optional = true }
 moka = { version = "0.12.10", features = ["sync"], optional = true }
-nix = { version = "0.26.2", features = ["signal"]}
+# `socket` and `uio` for sendmsg with SCM_RIGHTS, used to hand the listening
+# socket to the mount watchdog (src/listen_socket_handoff.rs).
+nix = { version = "0.26.2", features = ["signal", "socket", "uio"]}
 onc-rpc = "0.3.3"
 rand = "0.8"
 percent-encoding = { version = "2.3", optional = true }

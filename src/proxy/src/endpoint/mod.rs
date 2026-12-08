@@ -15,8 +15,9 @@ use crate::{
     error::ConnectError,
     tls::TlsConfig,
 };
+use futures::stream::{FuturesUnordered, StreamExt};
 use log::{error, info, warn};
-use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use std::{future::Future, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 use tokio::{sync::Mutex, time::Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -31,6 +32,12 @@ pub const ENDPOINT_MAX_BACKOFF: Duration = Duration::from_millis(500);
 
 /// Per-attempt TCP connection timeout for endpoint connections
 pub const ENDPOINT_TCP_PER_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How long an endpoint's IPv6 address has to connect before its IPv4 address is also
+/// dialed (the Happy Eyeballs Connection Attempt Delay, RFC 8305 section 5). This bounds
+/// the latency added when IPv6 is configured but does not work, and is many times the
+/// in-Region round trip, so a working IPv6 path wins.
+pub const ENDPOINT_CONNECTION_ATTEMPT_DELAY: Duration = Duration::from_millis(50);
 
 /// Per-attempt TLS connection timeout for endpoint connections
 pub const ENDPOINT_TLS_PER_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -227,7 +234,7 @@ impl<S: ProxyStream> Controller<S> {
                 );
                 continue;
             }
-            let addrs = family.candidates(all_addrs);
+            let mut addrs = family.candidates(all_addrs);
             if addrs.is_empty() {
                 warn!(
                     "conn={} event=endpoint_no_address_in_family fsId={} ipAddressFamily={}",
@@ -236,43 +243,64 @@ impl<S: ProxyStream> Controller<S> {
                 continue;
             }
 
-            for addr in addrs {
-                if Self::test_addr_connectivity(addr).await {
-                    let mut locked = tls_config.lock().await;
-                    locked.remote_addr = addr.to_string();
-                    locked.endpoint_mount_token = Some(endpoint.mount_token.clone());
-                    drop(locked);
+            let fs_id = &self.proxy_config.nested_config.fs_id;
+            let probe = |addr: SocketAddr| {
+                let conn = &conn;
+                async move {
+                    let reachable = Self::test_addr_connectivity(addr).await;
+                    if !reachable {
+                        warn!(
+                            "conn={} event=endpoint_unreachable_tcp fsId={} remoteAddr={}",
+                            conn, fs_id, addr
+                        );
+                    }
+                    reachable
+                }
+            };
 
-                    // Cap each TLS attempt so a single slow endpoint cannot
-                    // consume the entire init_deadline budget.
-                    let per_attempt_deadline =
-                        (Instant::now() + ENDPOINT_TLS_PER_ATTEMPT_TIMEOUT).min(deadline);
-                    let result = self
-                        .partition_finder
-                        .establish_connection(per_attempt_deadline, self.proxy_id)
-                        .await;
+            while let Some(FirstReachable { addr, outpaced }) =
+                first_reachable_addr(&addrs, ENDPOINT_CONNECTION_ATTEMPT_DELAY, probe).await
+            {
+                if !outpaced.is_empty() {
+                    let outpaced: Vec<String> = outpaced.iter().map(ToString::to_string).collect();
+                    warn!(
+                        "conn={} event=endpoint_preferred_address_slow fsId={} remoteAddr={} slowAddrs={}",
+                        conn,
+                        fs_id,
+                        addr,
+                        outpaced.join(",")
+                    );
+                }
+                addrs.retain(|candidate| *candidate != addr);
+                let mut locked = tls_config.lock().await;
+                locked.remote_addr = addr.to_string();
+                locked.endpoint_mount_token = Some(endpoint.mount_token.clone());
+                drop(locked);
 
-                    match result {
-                        Ok(conn_tuple) => {
-                            info!(
-                                "conn={} event=endpoint_selected fsId={} remoteAddr={} endpoints={}",
-                                conn, self.proxy_config.nested_config.fs_id, addr, endpoint_count
-                            );
-                            return Some(conn_tuple);
-                        }
-                        Err(e) => {
-                            warn!(
-                                "conn={} event=endpoint_unreachable_tls fsId={} remoteAddr={} error={:?}",
-                                conn, self.proxy_config.nested_config.fs_id, addr, e
-                            );
-                            continue;
-                        }
+                // Cap each TLS attempt so a single slow endpoint cannot
+                // consume the entire init_deadline budget.
+                let per_attempt_deadline =
+                    (Instant::now() + ENDPOINT_TLS_PER_ATTEMPT_TIMEOUT).min(deadline);
+                let result = self
+                    .partition_finder
+                    .establish_connection(per_attempt_deadline, self.proxy_id)
+                    .await;
+
+                match result {
+                    Ok(conn_tuple) => {
+                        info!(
+                            "conn={} event=endpoint_selected fsId={} remoteAddr={} endpoints={}",
+                            conn, self.proxy_config.nested_config.fs_id, addr, endpoint_count
+                        );
+                        return Some(conn_tuple);
+                    }
+                    Err(e) => {
+                        warn!(
+                            "conn={} event=endpoint_unreachable_tls fsId={} remoteAddr={} error={:?}",
+                            conn, self.proxy_config.nested_config.fs_id, addr, e
+                        );
                     }
                 }
-                warn!(
-                    "conn={} event=endpoint_unreachable_tcp fsId={} remoteAddr={}",
-                    conn, self.proxy_config.nested_config.fs_id, addr
-                );
             }
         }
 
@@ -302,6 +330,66 @@ impl<S: ProxyStream> Controller<S> {
                 warn!("Endpoint {} connection timed out: {}", addr, e);
                 false
             }
+        }
+    }
+}
+
+/// The first address to connect, and the addresses preferred over it that were still
+/// connecting when it did.
+#[derive(Debug, PartialEq)]
+struct FirstReachable {
+    addr: SocketAddr,
+    outpaced: Vec<SocketAddr>,
+}
+
+/// Dials `addrs` in order and returns the first to connect, or `None` if none does.
+///
+/// Each address is dialed when the attempt before it fails or has been in flight for
+/// `attempt_delay`, whichever comes first, so earlier addresses are preferred without
+/// waiting out a full connect timeout on one that does not answer (Happy Eyeballs,
+/// RFC 8305 section 5). Attempts still in flight when one connects are dropped.
+async fn first_reachable_addr<F, Fut>(
+    addrs: &[SocketAddr],
+    attempt_delay: Duration,
+    connect: F,
+) -> Option<FirstReachable>
+where
+    F: Fn(SocketAddr) -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let start = |addr: SocketAddr| {
+        let attempt = connect(addr);
+        async move { (addr, attempt.await) }
+    };
+
+    let (first, mut pending) = addrs.split_first()?;
+    let mut attempts = FuturesUnordered::new();
+    attempts.push(start(*first));
+    let mut failed = Vec::new();
+
+    loop {
+        tokio::select! {
+            Some((addr, connected)) = attempts.next() => {
+                if connected {
+                    let outpaced = addrs
+                        .iter()
+                        .take_while(|preferred| **preferred != addr)
+                        .filter(|preferred| !failed.contains(*preferred))
+                        .copied()
+                        .collect();
+                    return Some(FirstReachable { addr, outpaced });
+                }
+                failed.push(addr);
+            }
+            () = tokio::time::sleep(attempt_delay), if !pending.is_empty() => {}
+            else => return None,
+        }
+
+        if let Some((next, rest)) = pending.split_first() {
+            attempts.push(start(*next));
+            pending = rest;
+        } else if attempts.is_empty() {
+            return None;
         }
     }
 }
@@ -857,5 +945,156 @@ mod tests {
             last > max_ms / 2 && last <= max_ms,
             "expected final upper bound to plateau near max={max_ms}ms, got {last}ms"
         );
+    }
+
+    mod first_reachable_addr {
+        use super::super::{
+            first_reachable_addr, FirstReachable, ENDPOINT_CONNECTION_ATTEMPT_DELAY,
+        };
+        use std::{net::SocketAddr, sync::Mutex, time::Duration};
+        use tokio::time::Instant;
+
+        const V6: &str = "[2001:db8::1]:443";
+        const V4: &str = "192.0.2.1:443";
+
+        /// How a mocked connect attempt to one address ends.
+        #[derive(Clone, Copy)]
+        enum Outcome {
+            ConnectsAfter(Duration),
+            FailsAfter(Duration),
+            NeverAnswers,
+        }
+
+        /// Runs `first_reachable_addr` over IPv6 then IPv4 with the given outcomes and
+        /// returns the winner, the elapsed time and the offset at which each address was
+        /// dialed.
+        async fn race(
+            v6: Outcome,
+            v4: Outcome,
+        ) -> (
+            Option<FirstReachable>,
+            Duration,
+            Vec<(SocketAddr, Duration)>,
+        ) {
+            let v6_addr: SocketAddr = V6.parse().unwrap();
+            let v4_addr: SocketAddr = V4.parse().unwrap();
+            let started = Instant::now();
+            let dials = Mutex::new(Vec::new());
+
+            let winner = first_reachable_addr(
+                &[v6_addr, v4_addr],
+                ENDPOINT_CONNECTION_ATTEMPT_DELAY,
+                |addr| {
+                    dials.lock().unwrap().push((addr, started.elapsed()));
+                    let outcome = if addr == v6_addr { v6 } else { v4 };
+                    async move {
+                        match outcome {
+                            Outcome::ConnectsAfter(d) => {
+                                tokio::time::sleep(d).await;
+                                true
+                            }
+                            Outcome::FailsAfter(d) => {
+                                tokio::time::sleep(d).await;
+                                false
+                            }
+                            Outcome::NeverAnswers => {
+                                tokio::time::sleep(Duration::from_secs(3600)).await;
+                                false
+                            }
+                        }
+                    }
+                },
+            )
+            .await;
+
+            (winner, started.elapsed(), dials.into_inner().unwrap())
+        }
+
+        fn ms(n: u64) -> Duration {
+            Duration::from_millis(n)
+        }
+
+        fn reached(addr: &str, outpaced: &[&str]) -> Option<FirstReachable> {
+            Some(FirstReachable {
+                addr: addr.parse().unwrap(),
+                outpaced: outpaced.iter().map(|a| a.parse().unwrap()).collect(),
+            })
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn working_ipv6_wins_without_dialing_ipv4() {
+            let (winner, elapsed, dials) =
+                race(Outcome::ConnectsAfter(ms(2)), Outcome::ConnectsAfter(ms(1))).await;
+
+            assert_eq!(winner, reached(V6, &[]));
+            assert_eq!(elapsed, ms(2));
+            assert_eq!(dials.len(), 1);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn silent_ipv6_costs_only_the_attempt_delay() {
+            let (winner, elapsed, dials) =
+                race(Outcome::NeverAnswers, Outcome::ConnectsAfter(ms(1))).await;
+
+            assert_eq!(winner, reached(V4, &[V6]));
+            assert_eq!(elapsed, ENDPOINT_CONNECTION_ATTEMPT_DELAY + ms(1));
+            assert_eq!(
+                dials[1],
+                (V4.parse().unwrap(), ENDPOINT_CONNECTION_ATTEMPT_DELAY)
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn slow_ipv6_still_wins_if_it_connects_before_ipv4() {
+            let (winner, elapsed, dials) = race(
+                Outcome::ConnectsAfter(ms(60)),
+                Outcome::ConnectsAfter(ms(20)),
+            )
+            .await;
+
+            assert_eq!(winner, reached(V6, &[]));
+            assert_eq!(elapsed, ms(60));
+            assert_eq!(dials.len(), 2);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn ipv6_that_connects_after_ipv4_is_reported_as_outpaced() {
+            let (winner, elapsed, _) = race(
+                Outcome::ConnectsAfter(ms(200)),
+                Outcome::ConnectsAfter(ms(1)),
+            )
+            .await;
+
+            assert_eq!(winner, reached(V4, &[V6]));
+            assert_eq!(elapsed, ENDPOINT_CONNECTION_ATTEMPT_DELAY + ms(1));
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn failed_ipv6_dials_ipv4_immediately() {
+            let (winner, elapsed, dials) =
+                race(Outcome::FailsAfter(ms(0)), Outcome::ConnectsAfter(ms(1))).await;
+
+            assert_eq!(winner, reached(V4, &[]));
+            assert_eq!(elapsed, ms(1));
+            assert_eq!(dials[1], (V4.parse().unwrap(), ms(0)));
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn returns_none_when_every_address_fails() {
+            let (winner, _, dials) =
+                race(Outcome::FailsAfter(ms(5)), Outcome::FailsAfter(ms(5))).await;
+
+            assert_eq!(winner, None);
+            assert_eq!(dials.len(), 2);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn returns_none_without_addresses() {
+            let winner =
+                first_reachable_addr(&[], ENDPOINT_CONNECTION_ATTEMPT_DELAY, |_| async { true })
+                    .await;
+
+            assert_eq!(winner, None);
+        }
     }
 }

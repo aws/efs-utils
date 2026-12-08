@@ -12,8 +12,8 @@ documentation = "https://docs.rs/xdr-codec"
 readme = "README.md"
 keywords = ["encoding", "protocol", "xdr", "rfc4506", "serialization"]
 include = [ "src/**/*.rs", "tests/**/*.rs", "*.md", "Cargo.toml"  ]
-# Upstream's own quickcheck-based test suite (quickcheck 0.4, bytecodec feature)
-# is not maintained here; we vendor this crate for its runtime, not its tests.
+# Upstream's own test suite is not maintained here; we vendor this crate for its
+# runtime, not its tests.
 autotests = false
 autobenches = false
 
@@ -36,6 +36,3 @@ correctness = "warn"
 [dependencies]
 byteorder = "1.0"
 error-chain = "0.10"
-
-[dev-dependencies]
-quickcheck = "0.4"

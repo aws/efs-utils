@@ -50,7 +50,10 @@ DNS_NAME_SUFFIX = "amazonaws.com"
 
 
 @pytest.fixture(autouse=True)
-def setup(mocker):
+def setup(mocker, monkeypatch):
+    # get_configured_region reads these before instance metadata.
+    monkeypatch.delenv("AWS_REGION", raising=False)
+    monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
     mount_context = context.MountContext()
     mount_context.reset()
     mount_context.mount_type = constants.MOUNT_TYPE_EFS
@@ -268,19 +271,14 @@ def test_get_target_region_from_config_variable(mocker):
     assert TARGET_REGION == metadata.get_target_region(config, {})
 
 
-def test_get_configured_region_unset(monkeypatch):
-    monkeypatch.delenv("AWS_REGION", raising=False)
-    monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
-
+def test_get_configured_region_unset():
     assert (
         metadata.get_configured_region(get_config(DEFAULT_DNS_NAME_FORMAT), {}) is None
     )
 
 
-def test_get_configured_region_does_not_use_instance_metadata(mocker, monkeypatch):
+def test_get_configured_region_does_not_use_instance_metadata(mocker):
     """Falling back to the client's own region would defeat comparing against it."""
-    monkeypatch.delenv("AWS_REGION", raising=False)
-    monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
     mocker.patch(
         "efs_utils_common.metadata.get_region_from_instance_metadata",
         return_value=TARGET_REGION,

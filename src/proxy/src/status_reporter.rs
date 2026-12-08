@@ -2,6 +2,7 @@ use crate::awsfile_rpc::PartitionId;
 use crate::controller::ConnectionSearchState;
 use crate::{proxy_identifier::ProxyIdentifier, proxy_task::PerformanceStats};
 use anyhow::{Error, Result};
+use log::debug;
 use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -39,9 +40,10 @@ impl StatusReporter {
 
     // Note: This should only be called when a message is received by the receiver.
     pub async fn publish_status(&mut self, report: Report) {
-        match self.sender.send(report).await {
-            Ok(_) => (),
-            Err(e) => panic!("StatusReporter could not send report {}", e),
+        // send() fails only once the requester has been dropped (shutdown is
+        // underway); nobody is waiting for the report then.
+        if self.sender.send(report).await.is_err() {
+            debug!("Dropping status report: the requester is gone");
         }
     }
 
@@ -138,5 +140,25 @@ mod tests {
         assert!(r.last_proxy_update.is_none());
         assert_eq!(1, r.num_connections);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_requester_dropped() {
+        let (status_requester, mut status_reporter) = create_status_channel();
+        drop(status_requester);
+
+        assert!(status_reporter.await_report_request().await.is_err());
+        // Returns instead of panicking.
+        status_reporter
+            .publish_status(Report {
+                proxy_id: ProxyIdentifier::new(),
+                partition_id: None,
+                connection_state: ConnectionSearchState::Idle,
+                num_connections: 1,
+                last_proxy_update: None,
+                scale_up_attempt_count: 0,
+                restart_count: 0,
+            })
+            .await;
     }
 }

@@ -38,6 +38,8 @@ MOCK_CONFIG = MagicMock()
 
 def setup_mocks(mocker, patch_worker_threads=True):
     mocker.patch("efs_utils_common.proxy.start_watchdog")
+    # No watchdog runs in unit tests; the handoff has its own tests with real sockets.
+    mocker.patch("efs_utils_common.proxy.hand_listen_socket_to_watchdog")
     # MOCK_CONFIG is a MagicMock, so any real read of it yields a MagicMock (or
     # trips a side_effect another test installed) rather than a usable value.
     # Default the optional worker-thread item to "not configured"; tests that
@@ -90,6 +92,7 @@ def setup_mocks(mocker, patch_worker_threads=True):
 
 def setup_mocks_without_popen(mocker):
     mocker.patch("efs_utils_common.proxy.start_watchdog")
+    mocker.patch("efs_utils_common.proxy.hand_listen_socket_to_watchdog")
     # See the note in setup_mocks: MOCK_CONFIG cannot answer a real config read.
     mocker.patch(
         "efs_utils_common.proxy.get_efs_proxy_worker_threads", return_value=None
@@ -1118,3 +1121,91 @@ def test_bootstrap_proxy_closes_listen_socket_when_setup_fails(mocker, tmpdir):
             pass
     sock.close.assert_called_once_with()
     proxy.subprocess.Popen.assert_not_called()
+
+
+def test_bootstrap_proxy_hands_the_listening_socket_to_the_watchdog(mocker, tmpdir):
+    popen_mock, _ = setup_mocks(mocker)
+    handoff_mock = mocker.patch("efs_utils_common.proxy.hand_listen_socket_to_watchdog")
+
+    _bootstrap(mocker, str(tmpdir))
+
+    handoff_mock.assert_called_once()
+    listen_sock, state_file, state_file_dir = handoff_mock.call_args[0]
+    # start_watchdog is a MagicMock here, so it reports that it started the watchdog.
+    assert {
+        "wait_sec": constants.LISTEN_SOCKET_HANDOFF_WAIT_SEC
+    } == handoff_mock.call_args[1]
+    # The final name of the state file, which the watchdog reads.
+    assert "mocktempfile" == state_file
+    assert str(tmpdir) == state_file_dir
+    # The same socket efs-proxy inherits.
+    assert str(listen_sock.fileno()) in popen_mock.call_args[0][0]
+
+
+def test_bootstrap_proxy_does_not_hand_over_a_stunnel_port(mocker, tmpdir):
+    setup_mocks(mocker)
+    handoff_mock = mocker.patch("efs_utils_common.proxy.hand_listen_socket_to_watchdog")
+    mocker.patch("efs_utils_common.proxy.is_ocsp_enabled", return_value=False)
+    mocker.patch("efs_utils_common.proxy._stunnel_bin", return_value="/usr/bin/stunnel")
+
+    with proxy.bootstrap_proxy(
+        MOCK_CONFIG,
+        INIT_SYSTEM,
+        DNS_NAME,
+        FS_ID,
+        MOUNT_POINT,
+        {},
+        str(tmpdir),
+        efs_proxy_enabled=False,
+    ):
+        pass
+
+    handoff_mock.assert_not_called()
+
+
+def test_bootstrap_proxy_does_not_hand_over_a_port_in_another_netns(mocker, tmpdir):
+    setup_mocks(mocker)
+    handoff_mock = mocker.patch("efs_utils_common.proxy.hand_listen_socket_to_watchdog")
+    mocker.patch("efs_utils_common.proxy.is_ocsp_enabled", return_value=False)
+    mocker.patch(
+        "efs_utils_common.proxy._efs_proxy_bin", return_value="/usr/bin/efs-proxy"
+    )
+    mocker.patch("efs_utils_common.proxy.NetNS")
+
+    with proxy.bootstrap_proxy(
+        MOCK_CONFIG,
+        INIT_SYSTEM,
+        DNS_NAME,
+        FS_ID,
+        MOUNT_POINT,
+        {"netns": "/proc/1/net/ns"},
+        str(tmpdir),
+    ):
+        pass
+
+    handoff_mock.assert_not_called()
+
+
+def test_bootstrap_proxy_does_not_wait_for_a_watchdog_already_running(mocker, tmpdir):
+    setup_mocks(mocker)
+    mocker.patch("efs_utils_common.proxy.start_watchdog", return_value=False)
+    handoff_mock = mocker.patch("efs_utils_common.proxy.hand_listen_socket_to_watchdog")
+
+    _bootstrap(mocker, str(tmpdir))
+
+    assert {"wait_sec": 0} == handoff_mock.call_args[1]
+
+
+def test_bootstrap_proxy_does_not_hand_over_to_a_disabled_watchdog(mocker, tmpdir):
+    setup_mocks(mocker)
+    handoff_mock = mocker.patch("efs_utils_common.proxy.hand_listen_socket_to_watchdog")
+    mocker.patch(
+        "efs_utils_common.proxy.get_boolean_config_item_value",
+        side_effect=lambda config, section, item, **kwargs: not (
+            section == "mount-watchdog" and item == "enabled"
+        ),
+    )
+
+    _bootstrap(mocker, str(tmpdir))
+
+    handoff_mock.assert_not_called()

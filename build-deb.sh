@@ -11,7 +11,7 @@ set -ex
 
 BASE_DIR=$(pwd)
 BUILD_ROOT=${BASE_DIR}/build/debbuild
-VERSION=4.0.0
+VERSION=4.0.1
 RELEASE=1
 ARCH=$(dpkg --print-architecture)
 DEB_SYSTEM_RELEASE_PATH=/etc/os-release
@@ -43,7 +43,9 @@ fi
 # --locked: build strictly against the committed Cargo.lock. If the lock and the
 # manifests disagree this fails loudly instead of silently re-resolving and
 # rewriting the lock, so the shipped binary matches the vetted dependency versions.
-cargo build --release --locked -p efs-proxy --manifest-path ${BASE_DIR}/src/Cargo.toml
+# Clear MAKEFLAGS and MFLAGS: tikv-jemalloc-sys appends cargo's -j after an outer make's
+# "--" variables, which GNU make 4.4+ then reads as a target.
+env -u MAKEFLAGS -u MFLAGS cargo build --release --locked -p efs-proxy --manifest-path ${BASE_DIR}/src/Cargo.toml
 cd ${BASE_DIR}
 
 echo 'Copying application files'

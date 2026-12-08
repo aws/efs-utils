@@ -60,9 +60,15 @@ Refer to the official [Go documentation](https://go.dev/doc/install) for detaile
 
 ## GCC Version Requirements
 
-**For distributions with GCC 14 or later (Debian 13, Fedora 41/42, RHEL 10, openSUSE Tumbleweed, openSUSE Leap 16):**
+efs-utils builds with the distribution's default GCC when its `src/Cargo.lock` pins `aws-lc-fips-sys` 0.14 or later. To check the version a source tree pins:
 
-The AWS-LC FIPS module requires GCC version 13 or earlier. If your distribution uses GCC 14 or later by default, you'll need to use GCC 13 instead. If package manager does not provide GCC version 13 or earlier, follow [instruction](https://gcc.gnu.org/install/) to install desired version of GCC.
+```bash
+grep -A1 'name = "aws-lc-fips-sys"' src/Cargo.lock
+```
+
+**For a tree that pins `aws-lc-fips-sys` 0.13, on distributions with GCC 14 or later (Debian 13, Fedora 41/42, RHEL 10, openSUSE Tumbleweed, openSUSE Leap 16):**
+
+The AWS-LC FIPS module in `aws-lc-fips-sys` 0.13 requires GCC version 13 or earlier. If your distribution uses GCC 14 or later by default, you'll need to use GCC 13 instead. If package manager does not provide GCC version 13 or earlier, follow [instruction](https://gcc.gnu.org/install/) to install desired version of GCC.
 
 ```bash
 # Install GCC 13 (if not already installed)
@@ -85,7 +91,7 @@ export CXX=g++-13
 # Then proceed with the normal build steps
 ```
 
-**RHEL 10, use clang**
+**RHEL 10, for a tree that pins `aws-lc-fips-sys` 0.13, use clang**
 
 ```bash
 # Install clang
@@ -125,6 +131,8 @@ sudo yum -y install cmake3
 
 ## RPM-based Distributions
 
+`make rpm` builds with the distribution's `rust` and `cargo` packages. Where those are older than the Rust version in [Build Prerequisites](#build-prerequisites) (check with `rustc --version` after installing them), leave `rust cargo` out of the install command below, install Rust with rustup as in [Installing Rust and Cargo](#installing-rust-and-cargo), and run `make rpm-without-system-rust` instead of `make rpm`.
+
 ### RHEL/CentOS/Amazon Linux/Fedora
 
 ```bash
@@ -150,9 +158,11 @@ sudo zypper --no-gpg-checks install -y build/amazon-efs-utils*rpm
 
 ### Debian/Ubuntu
 
+The `rustc` packages of Debian and Ubuntu are older than the Rust version in [Build Prerequisites](#build-prerequisites), so install Rust with rustup first, as in [Installing Rust and Cargo](#installing-rust-and-cargo). `build-deb.sh` builds with the `cargo` on your `PATH`.
+
 ```bash
 sudo apt-get update
-sudo apt-get -y install git binutils rustc cargo libssl-dev pkg-config gettext make gcc g++ cmake wget perl # remove gcc g++ here if you already installed a compatible version following GCC Version Requirements instruction
+sudo apt-get -y install git binutils libssl-dev pkg-config gettext make gcc g++ cmake wget perl # remove gcc g++ here if you already installed a compatible version following GCC Version Requirements instruction
 git clone https://github.com/aws/efs-utils
 cd efs-utils
 ./build-deb.sh
@@ -229,7 +239,7 @@ In this case, the 'make rpm' command in the installation script above should be 
 
 ### AWS-LC FIPS module build issue: WARNING: FIPS build is known to fail on GCC >= 14 ###
 
-For Debian 13, Fedora 41/42, RHEL 10 and openSUSE Tumbleweed, default GCC version is higher than 14, follow instructions in GCC Version Requirements to install a compatiable GCC version.
+This applies to a tree that pins `aws-lc-fips-sys` 0.13. On Debian 13, Fedora 41/42, RHEL 10, and openSUSE Tumbleweed, the default GCC version is 14 or later; follow the instructions in GCC Version Requirements to install a compatible GCC version.
 
 ### AWS-LC FIPS module build issue: Your compiler (cc) is not supported due to a memcmp related bug reported ###
 

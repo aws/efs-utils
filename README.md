@@ -18,6 +18,8 @@ Efs-utils for EFS and S3 file systems are supported on the following Linux distr
 | RHEL 8               | `rpm` | `systemd` |
 | RHEL 9               | `rpm` | `systemd` |
 | RHEL 10              | `rpm` | `systemd` |
+| Debian 12            | `deb` | `systemd` |
+| Debian 13            | `deb` | `systemd` |
 | Ubuntu 20.04         | `deb` | `systemd` |
 | Ubuntu 22.04         | `deb` | `systemd` |
 | Ubuntu 24.04         | `deb` | `systemd` |
@@ -336,7 +338,14 @@ brew upgrade stunnel
 botocore based on that info. If botocore is already installed and does not meet the minimum required version,
 you can upgrade the botocore by following the [upgrade botocore section](#Upgrade-botocore).
 
-Download the `get-pip.py` script
+On Debian 12, Debian 13, Ubuntu 24.04, and Ubuntu 26.04, the system Python is externally managed and `pip` refuses to
+install into it, so install botocore from the distribution's package instead, and skip the `get-pip.py` steps below:
+```bash
+sudo apt-get update
+sudo apt-get -y install python3-botocore
+```
+
+On other distributions, download the `get-pip.py` script
 ### RPM
 ```bash
 sudo yum -y install wget
@@ -382,7 +391,7 @@ sudo python3 /tmp/get-pip.py
 sudo pip3 install botocore || sudo /usr/local/bin/pip3 install botocore
 ```
 
-Note: On Debian10 and Ubuntu20, botocore needs to be installed in a specific target folder:
+Note: On Ubuntu 20.04, botocore needs to be installed in a specific target folder:
 ```bash
 sudo python3 /tmp/get-pip.py
 sudo pip3 install --target /usr/lib/python3/dist-packages botocore || sudo /usr/local/bin/pip3 install --target /usr/lib/python3/dist-packages botocore
@@ -398,6 +407,12 @@ Pass `--upgrade` to the corresponding installation scripts above based on system
 
 ```bash
 sudo pip3 install botocore --upgrade
+```
+
+Where botocore came from the distribution's package (Debian 12 and 13, Ubuntu 24.04 and 26.04), upgrade that package instead:
+```bash
+sudo apt-get update
+sudo apt-get -y install --only-upgrade python3-botocore
 ```
 
 ## Enabling CloudWatch notifications

@@ -3,6 +3,7 @@
 # Licensed under the MIT License. See the LICENSE accompanying this file
 # for the specific language governing permissions and limitations under
 # the License.
+import errno
 import json
 import logging
 import os
@@ -810,6 +811,285 @@ def test_create_ca_supporting_files(tmpdir):
 
     assert "unique_subject = no" == index_attr_content
     assert "00" == serial_content
+
+
+def test_create_ca_supporting_files_repairs_empty_index_attr(tmpdir):
+    config = _get_config()
+    tls_dict = watchdog.tls_paths_dictionary(MOUNT_NAME, str(tmpdir))
+    watchdog.ca_dirs_check(config, tls_dict["database_dir"], tls_dict["certs_dir"])
+    # An interrupted write (for example on ENOSPC) leaves the file present but empty, which openssl
+    # reads as unique_subject = yes.
+    open(tls_dict["index_attr"], "w").close()
+
+    watchdog.ca_supporting_files_check(
+        tls_dict["index"], tls_dict["index_attr"], tls_dict["serial"], tls_dict["rand"]
+    )
+
+    with open(tls_dict["index_attr"], "r") as f:
+        assert f.read() == "unique_subject = no"
+
+
+# ---- The CA database must not grow across renewals ----
+
+
+def _ca_database_snapshot(tls_dict):
+    """Sorted sizes of everything openssl ca keeps under the mount directory.
+
+    Keyed by size rather than name because the one archived certificate is named after its serial.
+    """
+    sizes = []
+    for directory in (tls_dict["certs_dir"], tls_dict["database_dir"]):
+        for name in os.listdir(directory):
+            sizes.append(os.path.getsize(os.path.join(directory, name)))
+    return sorted(sizes)
+
+
+def _hex_serial(n):
+    """Serial as openssl writes it: upper-case hex with an even number of digits."""
+    serial = "%X" % n
+    return serial if len(serial) % 2 == 0 else "0" + serial
+
+
+def _renew(tmpdir, config, with_iam):
+    return watchdog.recreate_certificate(
+        config,
+        MOUNT_NAME,
+        COMMON_NAME,
+        FS_ID,
+        CREDENTIALS_SOURCE if with_iam else None,
+        AP_ID,
+        REGION,
+        SERVICE,
+        base_path=str(tmpdir),
+    )
+
+
+def _certificate_serial(certificate):
+    output = subprocess.check_output(
+        ["openssl", "x509", "-in", certificate, "-noout", "-serial"]
+    )
+    return output.decode().strip().split("=")[1]
+
+
+@pytest.mark.parametrize("with_iam", [False, True])
+def test_recreate_certificate_does_not_accumulate_ca_files(mocker, tmpdir, with_iam):
+    mocker.patch("watchdog.get_utc_now", return_value=FIXED_DT)
+    config = _get_config()
+    pk_path = _get_mock_private_key_path(mocker, tmpdir)
+    tls_dict = watchdog.tls_paths_dictionary(MOUNT_NAME, str(tmpdir))
+    _create_certificate_and_state(
+        tls_dict,
+        str(tmpdir),
+        pk_path,
+        FIXED_DT.strftime(DT_PATTERN),
+        security_credentials=CREDENTIALS if with_iam else None,
+        credentials_source=CREDENTIALS_SOURCE if with_iam else None,
+        ap_id=AP_ID,
+    )
+    certificate = os.path.join(tls_dict["mount_dir"], "certificate.pem")
+
+    creation_time, _ = _renew(tmpdir, config, with_iam)
+    assert creation_time == FIXED_DT.strftime(DT_PATTERN)
+    after_first_renewal = _ca_database_snapshot(tls_dict)
+
+    renewals = 50
+    for _ in range(renewals - 1):
+        creation_time, _ = _renew(tmpdir, config, with_iam)
+        assert creation_time == FIXED_DT.strftime(DT_PATTERN)
+
+    after_last_renewal = _ca_database_snapshot(tls_dict)
+    # Same file set, same sizes: nothing from earlier renewals is left behind.
+    assert after_last_renewal == after_first_renewal
+    assert os.listdir(tls_dict["certs_dir"]) == [_hex_serial(renewals) + ".pem"]
+    # openssl rotates .old backups during the run that follows the prune, so they exist but hold
+    # only the pruned state: the backed-up index is empty.
+    assert os.path.getsize(tls_dict["index"] + ".old") == 0
+    with open(tls_dict["index"]) as f:
+        assert len(f.readlines()) == 1
+    # Serial numbers keep increasing: mount-time cert was 00, renewals 01..renewals.
+    with open(tls_dict["serial"]) as f:
+        assert f.read().strip() == _hex_serial(renewals + 1)
+    assert _certificate_serial(certificate) == _hex_serial(renewals)
+    assert not os.path.exists(certificate + ".new")
+
+
+def test_recreate_certificate_cleans_up_archive_left_by_older_versions(
+    mocker, tmpdir, caplog
+):
+    caplog.set_level(logging.DEBUG)
+    mocker.patch("watchdog.get_utc_now", return_value=FIXED_DT)
+    config = _get_config()
+    pk_path = _get_mock_private_key_path(mocker, tmpdir)
+    tls_dict = watchdog.tls_paths_dictionary(MOUNT_NAME, str(tmpdir))
+    _create_certificate_and_state(
+        tls_dict, str(tmpdir), pk_path, FIXED_DT.strftime(DT_PATTERN), ap_id=AP_ID
+    )
+    # Simulate a host upgraded after a long time with the old code: hundreds of archived
+    # certificates, a long index.txt, and the .old backups openssl rotates.
+    archived = 300
+    for serial in range(archived):
+        with open(
+            os.path.join(tls_dict["certs_dir"], _hex_serial(serial) + ".pem"), "w"
+        ) as f:
+            f.write("archived certificate %d\n" % serial)
+    with open(tls_dict["index"], "w") as f:
+        f.writelines(
+            "V\t000101030000Z\t\t%s\tunknown\t/CN=x\n" % _hex_serial(s)
+            for s in range(archived)
+        )
+    for path in (tls_dict["index"], tls_dict["index_attr"], tls_dict["serial"]):
+        with open(path + ".old", "w") as f:
+            f.write("old")
+    with open(tls_dict["serial"], "w") as f:
+        f.write(_hex_serial(archived) + "\n")
+
+    creation_time, _ = _renew(tmpdir, config, with_iam=False)
+
+    assert creation_time == FIXED_DT.strftime(DT_PATTERN)
+    assert os.listdir(tls_dict["certs_dir"]) == [_hex_serial(archived) + ".pem"]
+    # openssl rotates .old backups during the run that follows the prune, so they exist but hold
+    # only the pruned state: the backed-up index is empty.
+    assert os.path.getsize(tls_dict["index"] + ".old") == 0
+    with open(tls_dict["index"]) as f:
+        assert len(f.readlines()) == 1
+    with open(tls_dict["serial"]) as f:
+        assert f.read().strip() == _hex_serial(archived + 1)
+    assert "Removed %d archived certificate(s)" % archived in caplog.text
+
+
+def test_recreate_certificate_renews_when_pruning_fails(mocker, tmpdir, caplog):
+    caplog.set_level(logging.WARNING)
+    mocker.patch("watchdog.get_utc_now", return_value=FIXED_DT)
+    config = _get_config()
+    pk_path = _get_mock_private_key_path(mocker, tmpdir)
+    tls_dict = watchdog.tls_paths_dictionary(MOUNT_NAME, str(tmpdir))
+    _create_certificate_and_state(
+        tls_dict, str(tmpdir), pk_path, FIXED_DT.strftime(DT_PATTERN), ap_id=AP_ID
+    )
+    real_remove = os.remove
+
+    def remove_unless_archived(path):
+        if os.path.dirname(path) == tls_dict["certs_dir"]:
+            raise PermissionError(errno.EACCES, "denied", path)
+        real_remove(path)
+
+    mocker.patch("os.remove", side_effect=remove_unless_archived)
+
+    creation_time, _ = _renew(tmpdir, config, with_iam=False)
+
+    assert creation_time == FIXED_DT.strftime(DT_PATTERN)
+    assert "Could not prune the CA database" in caplog.text
+    assert (
+        _certificate_serial(os.path.join(tls_dict["mount_dir"], "certificate.pem"))
+        == "01"
+    )
+
+
+def _fail_openssl_ca(mocker, output_bytes=None):
+    """Make `openssl ca` fail while every other openssl command keeps working.
+
+    output_bytes=None: openssl exits non-zero (subprocess_call returns None) without writing.
+    output_bytes=b"": openssl reports success but leaves an empty output file.
+    """
+    real_subprocess_call = watchdog.subprocess_call
+
+    def fake(cmd, error_message):
+        if not cmd.startswith("openssl ca "):
+            return real_subprocess_call(cmd, error_message)
+        if output_bytes is None:
+            return None
+        with open(cmd.split()[-1], "wb") as f:
+            f.write(output_bytes)
+        return b"", b""
+
+    return mocker.patch("watchdog.subprocess_call", side_effect=fake)
+
+
+@pytest.mark.parametrize(
+    "output_bytes", [None, b""], ids=["nonzero_exit", "empty_output"]
+)
+def test_recreate_certificate_keeps_current_certificate_when_openssl_fails(
+    mocker, tmpdir, caplog, output_bytes
+):
+    caplog.set_level(logging.ERROR)
+    mocker.patch("watchdog.get_utc_now", return_value=FIXED_DT)
+    config = _get_config()
+    pk_path = _get_mock_private_key_path(mocker, tmpdir)
+    tls_dict = watchdog.tls_paths_dictionary(MOUNT_NAME, str(tmpdir))
+    _create_certificate_and_state(
+        tls_dict, str(tmpdir), pk_path, FIXED_DT.strftime(DT_PATTERN), ap_id=AP_ID
+    )
+    certificate = os.path.join(tls_dict["mount_dir"], "certificate.pem")
+    with open(certificate, "rb") as f:
+        current_certificate = f.read()
+    _fail_openssl_ca(mocker, output_bytes)
+
+    assert _renew(tmpdir, config, with_iam=False) == (None, None)
+
+    with open(certificate, "rb") as f:
+        assert f.read() == current_certificate
+    assert not os.path.exists(certificate + ".new")
+    assert "keeping the current one" in caplog.text
+
+
+def test_recreate_certificate_keeps_current_certificate_when_rename_fails(
+    mocker, tmpdir, caplog
+):
+    caplog.set_level(logging.ERROR)
+    mocker.patch("watchdog.get_utc_now", return_value=FIXED_DT)
+    config = _get_config()
+    pk_path = _get_mock_private_key_path(mocker, tmpdir)
+    tls_dict = watchdog.tls_paths_dictionary(MOUNT_NAME, str(tmpdir))
+    _create_certificate_and_state(
+        tls_dict, str(tmpdir), pk_path, FIXED_DT.strftime(DT_PATTERN), ap_id=AP_ID
+    )
+    certificate = os.path.join(tls_dict["mount_dir"], "certificate.pem")
+    with open(certificate, "rb") as f:
+        current_certificate = f.read()
+    mocker.patch("os.rename", side_effect=PermissionError(errno.EACCES, "denied"))
+
+    assert _renew(tmpdir, config, with_iam=False) == (None, None)
+
+    with open(certificate, "rb") as f:
+        assert f.read() == current_certificate
+    assert not os.path.exists(certificate + ".new")
+    assert "Cannot replace" in caplog.text
+
+
+def test_prune_ca_database_only_removes_pem_files(tmpdir):
+    config = _get_config()
+    tls_dict = watchdog.tls_paths_dictionary(MOUNT_NAME, str(tmpdir))
+    watchdog.ca_dirs_check(config, tls_dict["database_dir"], tls_dict["certs_dir"])
+    watchdog.ca_supporting_files_check(
+        tls_dict["index"], tls_dict["index_attr"], tls_dict["serial"], tls_dict["rand"]
+    )
+    for name in ("00.pem", "01.pem", "notes.txt"):
+        open(os.path.join(tls_dict["certs_dir"], name), "w").close()
+
+    watchdog.prune_ca_database(tls_dict)
+
+    assert os.listdir(tls_dict["certs_dir"]) == ["notes.txt"]
+
+
+def test_check_certificate_leaves_state_alone_when_renewal_fails(mocker, tmpdir):
+    mocker.patch("watchdog.get_utc_now", return_value=FIXED_DT)
+    config = _get_config()
+    pk_path = _get_mock_private_key_path(mocker, tmpdir)
+    two_hours_back = (FIXED_DT - timedelta(hours=2)).strftime(DT_PATTERN)
+    tls_dict = watchdog.tls_paths_dictionary(MOUNT_NAME, str(tmpdir))
+    state = _create_certificate_and_state(
+        tls_dict, str(tmpdir), pk_path, two_hours_back, ap_id=AP_ID
+    )
+    _fail_openssl_ca(mocker)
+    sighup = mocker.patch("watchdog.send_signal_to_running_stunnel_process_group")
+
+    watchdog.check_certificate(
+        config, state, str(tmpdir), STATE_FILE, SERVICE, base_path=str(tmpdir)
+    )
+
+    with open(os.path.join(str(tmpdir), STATE_FILE), "r") as f:
+        assert json.load(f)["certificateCreationTime"] == two_hours_back
+    assert sighup.call_count == 0
 
 
 def test_create_ca_conf_with_awsprofile_no_credentials_found(mocker, caplog, tmpdir):

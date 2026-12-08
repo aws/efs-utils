@@ -41,7 +41,7 @@
 %{?!include_vendor_tarball:%define include_vendor_tarball true}
 
 Name      : amazon-efs-utils
-Version   : 4.0.0
+Version   : 4.0.1
 Release   : 1%{platform}
 Summary   : This package provides utilities for simplifying the use of EFS file systems
 
@@ -138,7 +138,9 @@ export CMAKE=/usr/bin/cmake3
 export JEMALLOC_SYS_WITH_LG_PAGE=16
 %endif
 cd %{_builddir}/%{name}/src
-cargo build --release --locked -p efs-proxy --manifest-path %{_builddir}/%{name}/src/Cargo.toml
+# Clear MAKEFLAGS and MFLAGS: tikv-jemalloc-sys appends cargo's -j after an outer make's
+# "--" variables, which GNU make 4.4+ then reads as a target.
+env -u MAKEFLAGS -u MFLAGS cargo build --release --locked -p efs-proxy --manifest-path %{_builddir}/%{name}/src/Cargo.toml
 
 %install
 mkdir -p %{buildroot}%{_sysconfdir}/amazon/efs
@@ -224,6 +226,11 @@ fi
 %clean
 
 %changelog
+* Thu Dec 3 2026 Aliya Jordan <aliyamjo@amazon.com> - 4.0.1
+- Add Debian 12 and 13 to supported distributions
+- Keep a TLS mount's port reserved while efs-proxy restarts
+- Remove stale TLS certificate files on renewal
+
 * Wed Nov 18 2026 Arron Norwell <norwella@amazon.com> - 4.0.0
 - Add endpoint mounts: mount EFS and S3 Files without a mount target, with the tls and iam mount options
 - Add connection_mode to pick mount targets, endpoints, or auto (mount target first, then endpoint), and endpoint_ip_address_family to pick IPv4 or IPv6 for endpoint mounts

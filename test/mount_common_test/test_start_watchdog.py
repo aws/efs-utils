@@ -22,7 +22,7 @@ def test_upstart_system(mocker):
     process_mock.returncode = 0
     popen_mock = mocker.patch("subprocess.Popen", return_value=process_mock)
 
-    proxy.start_watchdog("init")
+    assert proxy.start_watchdog("init") is True
 
     assert 2 == popen_mock.call_count
     assert "/sbin/start" in popen_mock.call_args[0][0]
@@ -32,7 +32,7 @@ def test_systemd_system(mocker):
     call_mock = mocker.patch("subprocess.call", return_value=1)
     popen_mock = mocker.patch("subprocess.Popen")
 
-    proxy.start_watchdog("systemd")
+    assert proxy.start_watchdog("systemd") is True
 
     utils.assert_called_once(call_mock)
     assert "systemctl" in call_mock.call_args[0][0]
@@ -102,3 +102,19 @@ def test_unknown_system(mocker):
     proxy.start_watchdog("unknown")
 
     utils.assert_not_called(popen_mock)
+
+
+def test_systemd_already_running_reports_not_started(mocker):
+    mocker.patch("subprocess.call", return_value=0)
+    popen_mock = mocker.patch("subprocess.Popen")
+
+    assert not proxy.start_watchdog("systemd")
+    popen_mock.assert_not_called()
+
+
+def test_upstart_already_running_reports_not_started(mocker):
+    process_mock = MagicMock()
+    process_mock.communicate.return_value = ("start/running", "")
+    mocker.patch("subprocess.Popen", return_value=process_mock)
+
+    assert not proxy.start_watchdog("init")

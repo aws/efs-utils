@@ -8,7 +8,9 @@
 #
 
 import base64
+import ctypes
 import errno
+import fcntl
 import hashlib
 import hmac
 import json
@@ -21,6 +23,8 @@ import re
 import shutil
 import signal
 import socket
+import stat
+import struct
 import subprocess
 import sys
 import threading
@@ -59,7 +63,7 @@ AMAZON_LINUX_2_RELEASE_VERSIONS = [
     AMAZON_LINUX_2_RELEASE_ID,
     AMAZON_LINUX_2_PRETTY_NAME,
 ]
-VERSION = "4.0.0"
+VERSION = "4.0.1"
 SERVICE = "elasticfilesystem"
 FS_PREFIX = "fs-"
 
@@ -241,6 +245,9 @@ DEFAULT_KERNEL_NFS_CLIENT_TEARDOWN_MAX_WAIT_SEC = 0
 # whether it logged that it keeps the tunnel past the grace period.
 KERNEL_NFS_CLIENT_GONE_TIME = "kernel_nfs_client_gone_time"
 KERNEL_NFS_CLIENT_WAIT_LOGGED = "kernel_nfs_client_wait_logged"
+# State file key: whether the watchdog logged that it refused to restart the tunnel because its
+# port is in use by another process. Cleared when a restart succeeds.
+TLS_PORT_UNAVAILABLE_LOGGED = "tls_port_unavailable_logged"
 
 MAC_OS_PLATFORM_LIST = ["darwin"]
 SYSTEM_RELEASE_PATH = "/etc/system-release"
@@ -253,6 +260,11 @@ EFS_PROXY_BIN = "efs-proxy"
 # Local copy of efs_utils_common.constants.EFS_PROXY_WORKER_THREADS_OPTION; the
 # installed watchdog is standalone and cannot import efs_utils_common.
 EFS_PROXY_WORKER_THREADS_OPTION = "--worker-threads"
+
+# Local copies of efs_utils_common.constants.EFS_PROXY_LISTEN_FD_OPTION and
+# efs_utils_common.network_utils.TUNNEL_LISTEN_ADDRESS.
+EFS_PROXY_LISTEN_FD_OPTION = "--listen-fd"
+TUNNEL_LISTEN_ADDRESS = "127.0.0.1"
 
 OPTIMIZE_READAHEAD_ITEM = "optimize_readahead"
 DEFAULT_NFS_MAX_READAHEAD_MULTIPLIER = 15
@@ -1520,6 +1532,556 @@ def command_uses_efs_proxy(command):
     return False
 
 
+# The watchdog keeps its own reference to the listening socket of each efs-proxy mount, so the
+# socket, and with it the mount's loopback port, outlives the proxy. While the watchdog holds
+# it, the port stays bound and no other process, of any user, can bind it, so the kernel NFS
+# client cannot be reconnected to anyone else. A restarted proxy is handed the same socket with
+# --listen-fd. No socket option that lets another socket share the port is used.
+#
+# The watchdog gets the socket in one of these ways:
+# - The mount helper hands its bound socket over a Unix socket in the state file directory
+#   when it starts efs-proxy.
+# - For a running efs-proxy whose socket it does not hold (the watchdog was restarted, or the
+#   mount was made by an older helper or while the watchdog was not running), the watchdog
+#   copies the socket from the proxy with pidfd_getfd, on Linux 5.6 and later.
+# - efs-proxy hands its own socket over the same Unix socket, again whenever the watchdog
+#   opens that socket anew, so a restarted watchdog gets it back on any kernel.
+# - Otherwise, the watchdog binds the port the first time the proxy is restarted, and keeps
+#   that socket from then on.
+LISTEN_SOCKET_HANDOFF_NAME = "watchdog-listen-sockets.sock"
+LISTEN_SOCKET_HANDOFF_BACKLOG = 128
+# The backlog efs-proxy listens with, for a socket the watchdog binds for a restart.
+LISTEN_BACKLOG = 1024
+# State file names are bounded by the file system's NAME_MAX.
+LISTEN_SOCKET_HANDOFF_MAX_NAME_BYTES = 255
+
+HeldListenSocket = namedtuple("HeldListenSocket", ["sock", "port"])
+
+# A running efs-proxy whose socket the watchdog does not hold (the watchdog was restarted, or
+# the mount was made by an older mount helper) has its listening socket copied from it with
+# pidfd_getfd, on Linux 5.6 and later. Elsewhere, efs-proxy hands its socket over itself.
+# Same numbers on every architecture: both syscalls are in the table shared by all of them.
+PIDFD_OPEN_SYSCALL = 434
+PIDFD_GETFD_SYSCALL = 438
+PROC_NET_TCP_FILE = "/proc/net/tcp"
+# TCP_LISTEN in /proc/net/tcp.
+PROC_NET_TCP_LISTEN_STATE = "0A"
+# Why sockets cannot be copied from efs-proxy on this host, once that is known; None if they
+# can, or it is not known yet. Set once, so the reason is logged once.
+pidfd_getfd_unavailable_reason = None
+
+# Held listening sockets, keyed by the final name of the mount's state file.
+held_listen_sockets = {}
+# Inode of the socket file each open handoff socket was bound to, keyed by file descriptor.
+listen_socket_handoff_inodes = {}
+# State files whose socket has been matched to their state at least once.
+claimed_listen_sockets = set()
+
+
+class TlsPortUnavailableError(Exception):
+    pass
+
+
+def get_tunnel_listen_port(state_file, state):
+    """Return the loopback port of the efs-proxy the state describes, or None.
+
+    None for stunnel, which cannot take over a socket, for a proxy started in another network
+    namespace, and on platforms other than Linux.
+    """
+    command = state.get("cmd") or []
+    if sys.platform != "linux" or not command_uses_efs_proxy(command):
+        return None
+    if os.path.basename(command[0]) == "nsenter":
+        return None
+    port = state.get("tls_port")
+    if isinstance(port, int) and not isinstance(port, bool):
+        return port
+    # State files written by older mount helpers have no "tls_port".
+    return get_port_from_state_file_name(state_file)
+
+
+def get_loopback_port(sock):
+    """Return the port of a TCP socket bound to the tunnel's loopback address, or None."""
+    try:
+        if sock.family != socket.AF_INET or sock.type != socket.SOCK_STREAM:
+            return None
+        address, port = sock.getsockname()
+    except OSError:
+        return None
+    if address != TUNNEL_LISTEN_ADDRESS or port == 0:
+        return None
+    return port
+
+
+# The ioctl that returns a file descriptor of a socket's network namespace, on Linux 4.9 and
+# later (SIOCGSKNS in linux/sockios.h).
+SIOCGSKNS = 0x894C
+WATCHDOG_NETWORK_NAMESPACE_PATH = "/proc/self/ns/net"
+
+
+def is_in_watchdog_network_namespace(sock: socket.socket) -> bool:
+    """Whether `sock` belongs to the watchdog's network namespace.
+
+    True when the namespaces cannot be read, as before Linux 4.9, where the kernel cannot report
+    a socket's namespace. A socket handed over then for a proxy started with nsenter is released
+    by claim_listen_socket instead.
+    """
+    try:
+        namespace_fd: int = fcntl.ioctl(sock.fileno(), SIOCGSKNS)
+    except OSError as e:
+        logging.debug("Cannot read the network namespace of a socket: %s", e)
+        return True
+    try:
+        socket_namespace: os.stat_result = os.fstat(namespace_fd)
+        watchdog_namespace: os.stat_result = os.stat(WATCHDOG_NETWORK_NAMESPACE_PATH)
+    except OSError as e:
+        logging.debug("Cannot compare the network namespaces of a socket: %s", e)
+        return True
+    finally:
+        os.close(namespace_fd)
+    return (socket_namespace.st_dev, socket_namespace.st_ino) == (
+        watchdog_namespace.st_dev,
+        watchdog_namespace.st_ino,
+    )
+
+
+def hold_listen_socket(state_file, sock, port):
+    previous = held_listen_sockets.pop(state_file, None)
+    if previous is not None and previous.sock is not sock:
+        previous.sock.close()
+    held_listen_sockets[state_file] = HeldListenSocket(sock, port)
+
+
+def release_listen_socket(state_file):
+    claimed_listen_sockets.discard(state_file)
+    held = held_listen_sockets.pop(state_file, None)
+    if held is not None:
+        held.sock.close()
+        logging.debug("Released the listening socket of %s", state_file)
+
+
+def open_listen_socket_handoff(state_file_dir=STATE_FILE_DIR, log_failure=True):
+    """Return a non-blocking Unix socket on which listening sockets are handed over.
+
+    The socket file is created only accessible to root, and every connection is checked to
+    come from root, so a socket is only accepted from a mount helper or efs-proxy. With `log_failure`
+    False, a failure is only logged at debug level, so that a retry on every poll does not
+    repeat the warning.
+    """
+    if sys.platform != "linux":
+        return None
+    # The first mount creates the directory, often after the watchdog has started at boot.
+    # The caller tries again on every poll until it exists.
+    if not os.path.isdir(state_file_dir):
+        return None
+    path = os.path.join(state_file_dir, LISTEN_SOCKET_HANDOFF_NAME)
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        old_umask = os.umask(0o177)
+        try:
+            server.bind(path)
+        finally:
+            os.umask(old_umask)
+        os.chmod(path, 0o600)
+        server.listen(LISTEN_SOCKET_HANDOFF_BACKLOG)
+        server.setblocking(False)
+        listen_socket_handoff_inodes[server.fileno()] = os.stat(path).st_ino
+    except OSError as e:
+        server.close()
+        logging.log(
+            logging.WARNING if log_failure else logging.DEBUG,
+            "Cannot receive listening sockets from the mount helper at %s: %s. The loopback "
+            "port of a new mount is free between its proxy exiting and its first restart. "
+            "Trying again on every poll.",
+            path,
+            e,
+        )
+        return None
+    logging.info("Receiving listening sockets from the mount helper at %s", path)
+    return server
+
+
+def is_listen_socket_handoff_current(server):
+    """Whether mount helpers can still reach `server`: its socket file is the one it bound.
+
+    Removing the files in the state file directory removes the socket file too, and a mount
+    helper then cannot connect, although the watchdog's socket is still open.
+    """
+    try:
+        path = server.getsockname()
+        st = os.stat(path)
+    except (OSError, TypeError):
+        return False
+    return stat.S_ISSOCK(st.st_mode) and st.st_ino == listen_socket_handoff_inodes.get(
+        server.fileno()
+    )
+
+
+def close_listen_socket_handoff(server):
+    listen_socket_handoff_inodes.pop(server.fileno(), None)
+    server.close()
+
+
+def reopen_listen_socket_handoff_if_needed(server, state_file_dir=STATE_FILE_DIR):
+    """Return the handoff socket to use for this poll, opening it again if it is gone."""
+    if server is not None and not is_listen_socket_handoff_current(server):
+        logging.info(
+            "The socket file listening sockets are handed over on was removed, "
+            "opening it again"
+        )
+        close_listen_socket_handoff(server)
+        server = None
+    if server is None:
+        server = open_listen_socket_handoff(state_file_dir, log_failure=False)
+    return server
+
+
+def get_peer_uid(conn):
+    creds = conn.getsockopt(
+        socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")
+    )
+    return struct.unpack("3i", creds)[1]
+
+
+def receive_handed_off_socket(conn):
+    """Read one state file name and listening socket from a mount helper or efs-proxy."""
+    if get_peer_uid(conn) != 0:
+        logging.warning("Ignoring a listening socket handed over by a non-root process")
+        return
+    conn.settimeout(1)
+    # Close-on-exec, so that no process the watchdog starts keeps the port bound, unless the
+    # socket is passed to it on purpose.
+    message, ancdata, flags, _ = conn.recvmsg(
+        LISTEN_SOCKET_HANDOFF_MAX_NAME_BYTES,
+        socket.CMSG_SPACE(struct.calcsize("i")),
+        socket.MSG_CMSG_CLOEXEC,
+    )
+    fds = []
+    for level, kind, data in ancdata:
+        if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+            usable = len(data) - len(data) % struct.calcsize("i")
+            fds.extend(
+                struct.unpack("%di" % (usable // struct.calcsize("i")), data[:usable])
+            )
+    socks = []
+    try:
+        # A peer can pass any kind of fd; wrapping one that is not a socket raises OSError.
+        # Close that fd and the ones after it, so none leaks; the finally closes the rest.
+        for i, fd in enumerate(fds):
+            try:
+                socks.append(socket.socket(fileno=fd))
+            except OSError:
+                for unwrapped in fds[i:]:
+                    try:
+                        os.close(unwrapped)
+                    except OSError:
+                        pass
+                raise
+        state_file = message.decode("utf-8", "replace")
+        if (
+            len(socks) != 1
+            or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
+            or not state_file.startswith(FS_PREFIX)
+            or os.path.basename(state_file) != state_file
+        ):
+            logging.warning("Ignoring a malformed listening socket handoff")
+            return
+        # Matched against the mount's port once its state file is read; see
+        # claim_listen_socket.
+        port = get_loopback_port(socks[0])
+        if port is None:
+            logging.warning(
+                "Ignoring the listening socket handed over for %s", state_file
+            )
+            return
+        # Held, a socket from the mount's network namespace keeps the port bound there, so a
+        # proxy the watchdog restarts in that namespace could not bind it.
+        if not is_in_watchdog_network_namespace(socks[0]):
+            logging.debug(
+                "Ignoring the listening socket handed over for %s from another network "
+                "namespace",
+                state_file,
+            )
+            return
+        hold_listen_socket(state_file, socks.pop(), port)
+        logging.debug("Holding the listening socket of %s on port %d", state_file, port)
+    finally:
+        for sock in socks:
+            sock.close()
+
+
+def receive_handed_off_listen_sockets(server):
+    """Accept every listening socket handed over since the last poll."""
+    if server is None:
+        return
+    while True:
+        try:
+            conn, _ = server.accept()
+        except (BlockingIOError, InterruptedError):
+            return
+        except OSError as e:
+            logging.warning("Cannot accept a listening socket handoff: %s", e)
+            return
+        try:
+            receive_handed_off_socket(conn)
+        except (OSError, ValueError) as e:
+            logging.warning("Cannot receive a listening socket handoff: %s", e)
+        finally:
+            conn.close()
+
+
+def claim_listen_socket(state_file, state):
+    """Keep the held socket of a mount only if it matches the mount's state.
+
+    A socket handed over for a tunnel that cannot take one over is released too. efs-proxy
+    started with nsenter hands over its socket from the mount's network namespace. Held, that
+    socket keeps the port bound there, so a proxy the watchdog restarts in that namespace
+    cannot bind it.
+    """
+    held = held_listen_sockets.get(state_file)
+    if held is None:
+        return
+    port = get_tunnel_listen_port(state_file, state)
+    if port is None:
+        logging.debug(
+            "The tunnel of %s cannot take over a listening socket, releasing the one handed over",
+            state_file,
+        )
+        release_listen_socket(state_file)
+        return
+    if held.port != port:
+        logging.warning(
+            "The listening socket held for %s is not on its port, releasing it",
+            state_file,
+        )
+        release_listen_socket(state_file)
+        return
+    claimed_listen_sockets.add(state_file)
+
+
+def find_listening_socket_inode(port, proc_file=PROC_NET_TCP_FILE):
+    """Return the inode of the socket listening on 127.0.0.1:`port`, or None."""
+    local_address = "0100007F:%04X" % port
+    try:
+        with open(proc_file) as f:
+            next(f, None)
+            for line in f:
+                fields = line.split()
+                if (
+                    len(fields) > 9
+                    and fields[1] == local_address
+                    and fields[3] == PROC_NET_TCP_LISTEN_STATE
+                ):
+                    return int(fields[9])
+    except (IOError, OSError, ValueError) as e:
+        logging.debug("Unable to read %s: %s", proc_file, e)
+    return None
+
+
+def find_fd_of_socket(pid, inode):
+    """Return the number of process `pid`'s file descriptor for socket `inode`, or None."""
+    fd_dir = "/proc/%d/fd" % pid
+    target = "socket:[%d]" % inode
+    try:
+        names = os.listdir(fd_dir)
+    except OSError as e:
+        logging.debug("Unable to list %s: %s", fd_dir, e)
+        return None
+    for name in names:
+        try:
+            if os.readlink(os.path.join(fd_dir, name)) == target:
+                return int(name)
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def _syscall(number, *args):
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    result = libc.syscall(ctypes.c_long(number), *[ctypes.c_long(a) for a in args])
+    if result == -1:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+    return result
+
+
+def pidfd_open(pid):
+    return _syscall(PIDFD_OPEN_SYSCALL, pid, 0)
+
+
+def pidfd_getfd(pidfd, target_fd):
+    """Return a copy, close-on-exec, of file descriptor `target_fd` of the pidfd's process."""
+    return _syscall(PIDFD_GETFD_SYSCALL, pidfd, target_fd, 0)
+
+
+def disable_pidfd_getfd(reason):
+    global pidfd_getfd_unavailable_reason
+    pidfd_getfd_unavailable_reason = reason
+    logging.info(
+        "Cannot copy listening sockets from running efs-proxy processes (%s). Each mount's "
+        "port is held once its efs-proxy hands its socket over, or from the proxy's first "
+        "restart",
+        reason,
+    )
+
+
+def copy_listen_socket_from_proxy(state_file, state, state_file_dir=STATE_FILE_DIR):
+    """Hold a copy of the listening socket of the mount's running efs-proxy.
+
+    For a mount whose socket the watchdog does not hold. Best effort: on failure the mount
+    is protected once its efs-proxy hands the socket over, or from the proxy's first restart.
+    """
+    if pidfd_getfd_unavailable_reason is not None or state_file in held_listen_sockets:
+        return
+    port = get_tunnel_listen_port(state_file, state)
+    pid = state.get("pid")
+    if port is None or not pid:
+        return
+    try:
+        pidfd = pidfd_open(pid)
+    except OSError as e:
+        if e.errno in (errno.ENOSYS, errno.EPERM, errno.EACCES):
+            disable_pidfd_getfd("pidfd_open: %s" % e)
+        else:
+            logging.debug(
+                "pidfd_open of efs-proxy %d for %s failed: %s", pid, state_file, e
+            )
+        return
+    try:
+        # The pidfd refers to this exact process, so checking it now rules out a pid that
+        # was reused after the state file was written.
+        if is_recorded_proxy_pid_stale(state) or not is_mount_stunnel_proc_running(
+            pid, state_file, state_file_dir
+        ):
+            return
+        inode = find_listening_socket_inode(port)
+        target_fd = None if inode is None else find_fd_of_socket(pid, inode)
+        if target_fd is None:
+            logging.debug(
+                "efs-proxy %d of %s has no socket listening on port %d",
+                pid,
+                state_file,
+                port,
+            )
+            return
+        try:
+            fd = pidfd_getfd(pidfd, target_fd)
+        except OSError as e:
+            if e.errno in (errno.ENOSYS, errno.EPERM, errno.EACCES):
+                disable_pidfd_getfd("pidfd_getfd: %s" % e)
+            else:
+                logging.debug(
+                    "pidfd_getfd of efs-proxy %d for %s failed: %s", pid, state_file, e
+                )
+            return
+    finally:
+        os.close(pidfd)
+    try:
+        sock = socket.socket(fileno=fd)
+    except OSError:
+        os.close(fd)
+        return
+    if get_loopback_port(sock) != port:
+        sock.close()
+        return
+    hold_listen_socket(state_file, sock, port)
+    claimed_listen_sockets.add(state_file)
+    logging.info(
+        "Holding the listening socket of %s on port %d, copied from efs-proxy %d",
+        state_file,
+        port,
+        pid,
+    )
+
+
+def release_listen_sockets_of_removed_mounts(
+    state_files, state_file_dir=STATE_FILE_DIR
+):
+    """Close the sockets of mounts whose state file is gone.
+
+    The mount helper hands a socket over after it writes the mount's temporary "~" state
+    file, and renames that file to its final name when the mount is done, however long the
+    mount takes. So a socket is kept while either file exists. Both are checked on disk,
+    because the rename can happen after `state_files` was listed. A temporary file left by a
+    mount helper that died is finalized or removed by reconcile_orphaned_temp_state_files.
+    """
+    for state_file in list(held_listen_sockets):
+        if state_file in state_files:
+            continue
+        if os.path.exists(os.path.join(state_file_dir, state_file)) or os.path.exists(
+            os.path.join(state_file_dir, "~" + state_file)
+        ):
+            continue
+        if state_file not in claimed_listen_sockets:
+            logging.info(
+                "Releasing the listening socket handed over for %s, which has no state file",
+                state_file,
+            )
+        release_listen_socket(state_file)
+    claimed_listen_sockets.intersection_update(held_listen_sockets)
+
+
+def get_listen_socket_for_restart(state_file, state):
+    """Return the listening socket a restarted efs-proxy inherits, or None for other tunnels.
+
+    That is the held socket of the mount. Without one, a socket is bound now and held from then
+    on. If the port cannot be bound, another process has it: one that took it while the proxy
+    was down, another program using a port in the TLS port range, or the old proxy that has
+    not fully exited. They cannot be told apart, and a proxy started now could not serve the
+    mount, so the restart is refused.
+
+    A tunnel that cannot inherit a socket gets None, and any socket handed over for it is
+    released first, so that the tunnel can bind the port itself.
+    """
+    claim_listen_socket(state_file, state)
+    port = get_tunnel_listen_port(state_file, state)
+    if port is None:
+        return None
+    held = held_listen_sockets.get(state_file)
+    if held is not None and held.port == port:
+        return held.sock
+    sock = socket.socket()
+    try:
+        # SO_REUSEADDR, so that connections of the proxy that just exited, left in TIME_WAIT
+        # on the port, do not block the bind. It would also let another SO_REUSEADDR socket
+        # bind the port while neither listens, so listen at once: from then on no other
+        # socket can bind the port, and if one did in between, listen fails here.
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((TUNNEL_LISTEN_ADDRESS, port))
+        sock.listen(LISTEN_BACKLOG)
+    except OSError as e:
+        sock.close()
+        raise TlsPortUnavailableError(
+            "port %d is in use by another process (%s). The mount's NFS traffic may be going "
+            "to that process. Unmount and mount the file system again." % (port, e)
+        )
+    hold_listen_socket(state_file, sock, port)
+    claimed_listen_sockets.add(state_file)
+    return sock
+
+
+def popen_tunnel(command, listen_sock):
+    """Start the tunnel; efs-proxy inherits `listen_sock`, which the watchdog keeps holding."""
+    extra_args = []
+    pass_fds = ()
+    if listen_sock is not None:
+        extra_args = [EFS_PROXY_LISTEN_FD_OPTION, str(listen_sock.fileno())]
+        pass_fds = (listen_sock.fileno(),)
+    return popen_with_spawn_deadline(
+        command + extra_args,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+        pass_fds=pass_fds,
+    )
+
+
 def start_tls_tunnel(child_procs, state, state_file_dir, state_file):
     """
     Reads the command from the state file, and uses it to start a subprocess.
@@ -1540,15 +2102,10 @@ def start_tls_tunnel(child_procs, state, state_file_dir, state_file):
     command = update_stunnel_command_for_ecs_amazon_linux_2(
         command, state, state_file_dir, state_file
     )
+    listen_sock = get_listen_socket_for_restart(state_file, state)
     tunnel = None
     try:
-        tunnel = popen_with_spawn_deadline(
-            command,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-            close_fds=True,
-        )
+        tunnel = popen_tunnel(command, listen_sock)
     except FileNotFoundError as e:
         if efs_proxy_enabled:
             logging.warning("Watchdog failed to start efs-proxy due to %s", e)
@@ -1636,6 +2193,9 @@ def cleanup_mount_state_if_stunnel_not_running(
                     raise
 
         os.remove(state_file_path)
+        # The proxy has exited and the mount is gone, so free the port: a connection the
+        # kernel's NFS client makes during its teardown is refused, not left unanswered.
+        release_listen_socket(state_file)
 
         if mount_state_dir is not None:
             mount_state_dir_abs_path = os.path.join(state_file_dir, mount_state_dir)
@@ -1687,6 +2247,18 @@ def restart_tls_tunnel(child_procs, state, state_file_dir, state_file):
         # Retry on the next poll instead of exiting the watchdog for every mount.
         logging.warning("TLS tunnel for %s did not start, will retry", state_file)
         return
+    except TlsPortUnavailableError as e:
+        # Every poll retries the restart. Log the refusal as an error once, not on each poll.
+        if state.get(TLS_PORT_UNAVAILABLE_LOGGED):
+            logging.debug(
+                "Still not restarting the TLS tunnel for %s: %s", state_file, e
+            )
+            return
+        logging.error("Not restarting the TLS tunnel for %s: %s", state_file, e)
+        state[TLS_PORT_UNAVAILABLE_LOGGED] = True
+        rewrite_state_file(state, state_file_dir, state_file)
+        return
+    state.pop(TLS_PORT_UNAVAILABLE_LOGGED, None)
     state["pid"] = new_tunnel_pid
 
     logging.debug("Rewriting %s with new pid: %d", state_file, new_tunnel_pid)
@@ -1850,6 +2422,11 @@ def check_efs_mounts(
 
         current_time = time.time()
         if "unmount_time" in state:
+            # The held socket is kept until the mount's state is cleaned up: the kernel can
+            # still have an NFS client on the port, and if the proxy exits before then, the
+            # port must not be free for another process. If the proxy exits in this period,
+            # a connection the kernel makes waits unanswered until the cleanup closes the
+            # socket.
             if max_wait_sec > 0 and not nfs_client_ports_read:
                 nfs_client_ports = get_local_nfs_client_ports()
                 nfs_client_ports_read = True
@@ -1897,6 +2474,8 @@ def check_efs_mounts(
             if is_mount_stunnel_proc_running(
                 state.get("pid"), state_file, state_file_dir
             ):
+                claim_listen_socket(state_file, state)
+                copy_listen_socket_from_proxy(state_file, state, state_file_dir)
                 check_stunnel_health(
                     config, state, state_file_dir, state_file, child_procs, nfs_mounts
                 )
@@ -1907,6 +2486,8 @@ def check_efs_mounts(
             verify_and_update_readahead(
                 nfs_mounts[mount].mountpoint, config, nfs_mounts[mount]
             )
+
+    release_listen_sockets_of_removed_mounts(set(state_files.values()), state_file_dir)
 
 
 # Only modify read_ahead_kb on Linux kernels affected by the 5.4+ NFS
@@ -2485,6 +3066,7 @@ def recreate_certificate(
     certificate = os.path.join(tls_paths["mount_dir"], "certificate.pem")
 
     ca_dirs_check(config, tls_paths["database_dir"], tls_paths["certs_dir"])
+    prune_ca_database(tls_paths)
     ca_supporting_files_check(
         tls_paths["index"],
         tls_paths["index_attr"],
@@ -2526,6 +3108,8 @@ def recreate_certificate(
     not_before = get_certificate_timestamp(current_time, minutes=-NOT_BEFORE_MINS)
     not_after = get_certificate_timestamp(current_time, hours=NOT_AFTER_HOURS)
 
+    # Sign into a temporary file so a failed run leaves certificate.pem untouched.
+    new_certificate = certificate + ".new"
     cmd = (
         "openssl ca -startdate %s -enddate %s -selfsign -batch -notext -config %s -in %s -out %s"
         % (
@@ -2533,11 +3117,60 @@ def recreate_certificate(
             not_after,
             certificate_config,
             certificate_signing_request,
-            certificate,
+            new_certificate,
         )
     )
-    subprocess_call(cmd, "Failed to create self-signed client-side certificate")
+    result = subprocess_call(
+        cmd, "Failed to create self-signed client-side certificate"
+    )
+    if (
+        result is None
+        or not os.path.isfile(new_certificate)
+        or os.path.getsize(new_certificate) == 0
+    ):
+        logging.error(
+            "Cannot recreate self-signed certificate at %s, keeping the current one",
+            certificate,
+        )
+        check_and_remove_file(new_certificate)
+        return None, None
+
+    try:
+        os.rename(new_certificate, certificate)
+    except OSError as e:
+        logging.error(
+            "Cannot replace %s with the renewed certificate, keeping the current one: %s",
+            certificate,
+            e,
+        )
+        check_and_remove_file(new_certificate)
+        return None, None
     return current_time.strftime(CERT_DATETIME_FORMAT), credentials_expiration
+
+
+def prune_ca_database(tls_paths):
+    """Remove the files `openssl ca` writes besides certificate.pem.
+
+    Nothing reads them: the tunnel uses certificate.pem only, and this CA never revokes
+    certificates or issues CRLs. `serial` is kept so serial numbers keep increasing.
+    """
+    certs_dir = tls_paths["certs_dir"]
+    try:
+        archived = [name for name in os.listdir(certs_dir) if name.endswith(".pem")]
+        for name in archived:
+            os.remove(os.path.join(certs_dir, name))
+        open(tls_paths["index"], "w").close()
+        for path in (tls_paths["index"], tls_paths["index_attr"], tls_paths["serial"]):
+            check_and_remove_file(path + ".old")
+    except OSError as e:
+        logging.warning(
+            "Could not prune the CA database in %s: %s", tls_paths["mount_dir"], e
+        )
+        return
+    if archived:
+        logging.debug(
+            "Removed %d archived certificate(s) from %s", len(archived), certs_dir
+        )
 
 
 def get_private_key_path():
@@ -2962,7 +3595,8 @@ def ca_supporting_files_check(index_path, index_attr_path, serial_path, rand_pat
     if not os.path.isfile(index_path):
         open(index_path, "w").close()
         _recreate_file_warning(index_path)
-    if not os.path.isfile(index_attr_path):
+    # An empty index.txt.attr makes openssl default to unique_subject = yes.
+    if not os.path.isfile(index_attr_path) or os.path.getsize(index_attr_path) == 0:
         with open(index_attr_path, "w+") as f:
             f.write("unique_subject = no")
         _recreate_file_warning(index_attr_path)
@@ -3368,10 +4002,20 @@ def main():
 
         clean_up_previous_tunnel_pids()
         clean_up_certificate_lock_file()
+        # So that the handoff socket exists before the first mount, which then need not wait.
+        try:
+            create_required_directory(config, STATE_FILE_DIR)
+        except OSError as e:
+            logging.warning("Cannot create %s: %s", STATE_FILE_DIR, e)
+        listen_socket_handoff = open_listen_socket_handoff()
 
         while True:
             config = read_config()
 
+            listen_socket_handoff = reopen_listen_socket_handoff_if_needed(
+                listen_socket_handoff
+            )
+            receive_handed_off_listen_sockets(listen_socket_handoff)
             reconcile_orphaned_temp_state_files()
             check_efs_mounts(
                 config,

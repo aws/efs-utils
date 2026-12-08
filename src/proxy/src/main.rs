@@ -3,6 +3,15 @@
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+/// jemalloc options, read when jemalloc initializes before `main` and before
+/// `thp::disable_transparent_huge_pages` can run. `thp:never` keeps the arenas
+/// set up at that point off huge pages. `_RJEM_MALLOC_CONF` still overrides it.
+#[cfg(not(target_env = "musl"))]
+#[export_name = "_rjem_malloc_conf"]
+static JEMALLOC_CONF: Option<&'static std::ffi::c_char> =
+    // SAFETY: points at a NUL-terminated string literal with static lifetime.
+    Some(unsafe { &*c"thp:never".as_ptr() });
+
 use clap::Parser;
 use efs_proxy::aws::cw_publisher::{self, CloudWatchClient, CW_NAMESPACE_EFS};
 use efs_proxy::aws::s3_client::S3ClientStandardBuilder;
@@ -11,13 +20,16 @@ use efs_proxy::config_parser::ProxyConfig;
 use efs_proxy::connections::{PlainTextPartitionFinder, TlsPartitionFinder};
 use efs_proxy::controller::Controller;
 use efs_proxy::inherited_listener::listener_for;
+use efs_proxy::listen_socket_handoff;
 use efs_proxy::logger;
 use efs_proxy::read_bypass;
 use efs_proxy::status_reporter;
+use efs_proxy::thp;
 use efs_proxy::tls::get_tls_config;
 use efs_proxy::tls::TlsConfig;
 use efs_proxy::utils::is_running_on_lambda;
-use log::{debug, error, info};
+use log::{debug, error, info, warn};
+use std::io;
 use std::num::NonZeroUsize;
 use std::os::fd::RawFd;
 use std::path::Path;
@@ -115,6 +127,10 @@ fn build_runtime(worker_threads: Option<NonZeroUsize>) -> runtime::Runtime {
 /// `--excl-start` / `--excl-stop`.
 // GRCOV_STOP_COVERAGE
 fn main() {
+    // Before the runtime and its worker threads exist, so their memory is never
+    // backed by huge pages.
+    let thp_disable_result = thp::disable_transparent_huge_pages();
+
     let args = Args::parse();
 
     // Written to stderr, which the mount helper captures and embeds in the
@@ -128,7 +144,7 @@ fn main() {
         std::process::exit(1);
     }
 
-    build_runtime(args.worker_threads).block_on(run(args));
+    build_runtime(args.worker_threads).block_on(run(args, thp_disable_result));
 }
 // GRCOV_BEGIN_COVERAGE
 
@@ -172,7 +188,20 @@ fn apply_read_bypass_overrides(
     requested_but_unavailable
 }
 
-async fn run(args: Args) {
+/// Log the outcome of `thp::disable_transparent_huge_pages`, which runs before
+/// the logger exists.
+fn log_thp_disable_result(result: &io::Result<()>) {
+    match result {
+        Ok(()) => debug!("Transparent huge pages disabled for efs-proxy"),
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => {}
+        Err(e) => warn!(
+            "Failed to disable transparent huge pages; memory use may be higher on hosts with THP set to always. {}",
+            e
+        ),
+    }
+}
+
+async fn run(args: Args, thp_disable_result: io::Result<()>) {
     let read_bypass_unavailable;
     let proxy_config = match ProxyConfig::from_path(Path::new(&args.proxy_config_path)) {
         Ok(mut config) => {
@@ -192,6 +221,7 @@ async fn run(args: Args) {
         info!("Read bypass is requested but this efs-proxy is built without it; continuing without read bypass");
     }
 
+    log_thp_disable_result(&thp_disable_result);
     log_worker_threads(args.worker_threads);
 
     info!("Running with configuration: {:?}", proxy_config);
@@ -227,6 +257,13 @@ async fn run(args: Args) {
     };
 
     let listener = listener_for(args.listen_fd, &proxy_config.nested_config.listen_addr).await;
+    // Keeps the watchdog holding this listening socket across watchdog restarts, so the port
+    // stays bound if this proxy exits. Started before the listener moves into the Controller.
+    let _listen_socket_handoff = listen_socket_handoff::spawn(
+        Path::new(&args.proxy_config_path),
+        &listener,
+        sigterm_cancellation_token.clone(),
+    );
 
     let controller_handle = if args.tls {
         let tls_config = match get_tls_config(
