@@ -317,9 +317,65 @@ impl GetOpSerializedSize for nfs_cb_resop4 {
     }
 }
 
+impl Drop for entry4 {
+    fn drop(&mut self) {
+        let mut next = self.nextentry.take();
+        while let Some(mut e) = next {
+            next = e.nextentry.take();
+        }
+    }
+}
+
+impl<Out: xdr_codec::Write> xdr_codec::Pack<Out> for entry4 {
+    fn pack(&self, out: &mut Out) -> xdr_codec::Result<usize> {
+        let mut sz = 0;
+        let mut cur = Some(self);
+        while let Some(e) = cur {
+            sz += e.cookie.pack(out)? + e.name.pack(out)? + e.attrs.pack(out)?;
+            cur = e.nextentry.as_deref();
+            sz += cur.is_some().pack(out)?;
+        }
+        Ok(sz)
+    }
+}
+
+impl<In: xdr_codec::Read> xdr_codec::Unpack<In> for entry4 {
+    fn unpack(input: &mut In) -> xdr_codec::Result<(entry4, usize)> {
+        let mut sz = 0;
+        let mut chain = Vec::new();
+        loop {
+            let (cookie, fsz) = xdr_codec::Unpack::unpack(input)?;
+            sz += fsz;
+            let (name, fsz) = xdr_codec::Unpack::unpack(input)?;
+            sz += fsz;
+            let (attrs, fsz) = xdr_codec::Unpack::unpack(input)?;
+            sz += fsz;
+            chain.push(entry4 {
+                cookie,
+                name,
+                attrs,
+                nextentry: None,
+            });
+            let (more, fsz): (bool, usize) = xdr_codec::Unpack::unpack(input)?;
+            sz += fsz;
+            if !more {
+                break;
+            }
+        }
+        let mut head = chain.pop().expect("the loop pushes at least one entry");
+        while let Some(mut prev) = chain.pop() {
+            prev.nextentry = Some(Box::new(head));
+            head = prev;
+        }
+        Ok((head, sz))
+    }
+}
+
 mod tests {
     use super::*;
     use bytes::Bytes;
+    use std::io::Cursor;
+    use xdr_codec::Unpack;
 
     #[test]
     fn test_get_op_serialized_size() {
@@ -565,5 +621,82 @@ mod tests {
             write_size, write_dataref_size,
             "OP_WRITE with owned data and DataRef should have same serialized size"
         );
+    }
+
+    fn entry_chain(n: u64) -> Option<Box<entry4>> {
+        let mut head = None;
+        for i in (0..n).rev() {
+            head = Some(Box::new(entry4 {
+                cookie: i + 3,
+                name: utf8string(format!("{:04x}", i % 65536).into_bytes()),
+                attrs: fattr4 {
+                    attrmask: bitmap4(vec![]),
+                    attr_vals: attrlist4(vec![]),
+                },
+                nextentry: head,
+            }));
+        }
+        head
+    }
+
+    #[test]
+    fn test_entry4_chain_wire_format() {
+        let list = dirlist4 {
+            entries: entry_chain(2),
+            eof: true,
+        };
+        let mut buffer = Vec::new();
+        let packed_size = list.pack(&mut buffer).expect("Packing failed");
+
+        let (present, absent, eof) = ([0, 0, 0, 1], [0, 0, 0, 0], [0, 0, 0, 1]);
+        let empty_attrs = [0; 8];
+        let entry = |cookie: u8, name: &[u8]| {
+            [
+                &[0, 0, 0, 0, 0, 0, 0, cookie][..],
+                &[0, 0, 0, 4],
+                name,
+                &empty_attrs,
+            ]
+            .concat()
+        };
+        let expected_bytes: Vec<u8> = [
+            &present[..],
+            &entry(3, b"0000"),
+            &present,
+            &entry(4, b"0001"),
+            &absent,
+            &eof,
+        ]
+        .concat();
+        assert_eq!(buffer, expected_bytes);
+        assert_eq!(packed_size, expected_bytes.len());
+
+        let (unpacked, unpacked_size) =
+            dirlist4::unpack(&mut Cursor::new(&buffer[..])).expect("Unpacking failed");
+        assert_eq!(unpacked, list);
+        assert_eq!(unpacked_size, packed_size);
+    }
+
+    #[test]
+    fn test_entry4_deep_chain_on_small_stack() {
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let list = dirlist4 {
+                    entries: entry_chain(100_000),
+                    eof: true,
+                };
+                let mut buffer = Vec::new();
+                list.pack(&mut buffer).expect("Packing failed");
+                let (unpacked, unpacked_size) =
+                    dirlist4::unpack(&mut Cursor::new(&buffer[..])).expect("Unpacking failed");
+                assert_eq!(unpacked_size, buffer.len());
+                let mut repacked = Vec::new();
+                unpacked.pack(&mut repacked).expect("Repacking failed");
+                assert!(repacked == buffer, "repacked bytes differ");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }
