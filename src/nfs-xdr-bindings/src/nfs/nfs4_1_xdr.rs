@@ -4768,16 +4768,6 @@ impl<Out: xdr_codec::Write> xdr_codec::Pack<Out> for dirlist4 {
     }
 }
 
-impl<Out: xdr_codec::Write> xdr_codec::Pack<Out> for entry4 {
-    fn pack(&self, out: &mut Out) -> xdr_codec::Result<usize> {
-        Ok(self.cookie.pack(out)?
-            + self.name.pack(out)?
-            + self.attrs.pack(out)?
-            + self.nextentry.pack(out)?
-            + 0)
-    }
-}
-
 impl<Out: xdr_codec::Write> xdr_codec::Pack<Out> for exist_lock_owner4 {
     fn pack(&self, out: &mut Out) -> xdr_codec::Result<usize> {
         Ok(self.lock_stateid.pack(out)? + self.lock_seqid.pack(out)? + 0)
@@ -10674,37 +10664,6 @@ impl<In: xdr_codec::Read> xdr_codec::Unpack<In> for dirlist4 {
                     v
                 },
                 eof: {
-                    let (v, fsz) = xdr_codec::Unpack::unpack(input)?;
-                    sz += fsz;
-                    v
-                },
-            },
-            sz,
-        ))
-    }
-}
-
-impl<In: xdr_codec::Read> xdr_codec::Unpack<In> for entry4 {
-    fn unpack(input: &mut In) -> xdr_codec::Result<(entry4, usize)> {
-        let mut sz = 0;
-        Ok((
-            entry4 {
-                cookie: {
-                    let (v, fsz) = xdr_codec::Unpack::unpack(input)?;
-                    sz += fsz;
-                    v
-                },
-                name: {
-                    let (v, fsz) = xdr_codec::Unpack::unpack(input)?;
-                    sz += fsz;
-                    v
-                },
-                attrs: {
-                    let (v, fsz) = xdr_codec::Unpack::unpack(input)?;
-                    sz += fsz;
-                    v
-                },
-                nextentry: {
                     let (v, fsz) = xdr_codec::Unpack::unpack(input)?;
                     sz += fsz;
                     v
