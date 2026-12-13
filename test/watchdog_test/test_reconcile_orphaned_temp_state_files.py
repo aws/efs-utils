@@ -11,6 +11,7 @@ import errno
 import json
 import logging
 import os
+import sys
 import time
 
 import pytest
@@ -23,6 +24,10 @@ TEMP_NAME = "~fs-deadbeef.mount.dir.12345"
 FINAL_NAME = "fs-deadbeef.mount.dir.12345"
 MOUNT_STATE_DIR = FINAL_NAME + "+"
 PID = 4242
+
+LINUX_ONLY = pytest.mark.skipif(
+    not sys.platform.startswith("linux"), reason="reads Linux procfs"
+)
 WRITER_PID = 31337
 WRITER_START = 123456789
 
@@ -128,6 +133,7 @@ def test_finalizing_keeps_mount_artifacts(tmpdir, mocker):
     assert os.path.exists(cert) and os.path.isdir(str(msd))
 
 
+@LINUX_ONLY
 def test_writer_check_reads_real_proc_stat(tmpdir):
     # Unmocked: our own pid is alive with its real start time, so the temp stays.
     temp = _temp(
@@ -379,6 +385,7 @@ def test_skips_temp_when_stat_fails(tmpdir, mocker):
 # ---- get_process_start_time ----
 
 
+@LINUX_ONLY
 def test_get_process_start_time_of_self_is_stable():
     first = watchdog.get_process_start_time(os.getpid())
 

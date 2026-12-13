@@ -650,7 +650,7 @@ mod tests {
         let fd = client.as_raw_fd();
         assert_eq!(getsockopt_int(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE), 1);
         // macOS names the idle option TCP_KEEPALIVE.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         let keepalive_idle_opt = libc::TCP_KEEPIDLE;
         #[cfg(target_os = "macos")]
         let keepalive_idle_opt = libc::TCP_KEEPALIVE;
