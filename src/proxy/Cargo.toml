@@ -3,7 +3,7 @@
 name = "efs-proxy"
 edition = "2021"
 # The version of efs-proxy is tied to efs-utils.
-version = "4.0.1"
+version = "4.0.2"
 publish = false
 license = "MIT"
 
@@ -33,7 +33,6 @@ cloudwatch = [
 # endpoint_mode = endpoint. Without it such a config is rejected.
 endpoint = [
     "amzn-efs-client-core/endpoint",
-    "dep:percent-encoding",
     "dep:serde_json",
 ]
 
@@ -83,7 +82,6 @@ moka = { version = "0.12.10", features = ["sync"], optional = true }
 nix = { version = "0.26.2", features = ["signal", "socket", "uio"]}
 onc-rpc = "0.3.3"
 rand = "0.8"
-percent-encoding = { version = "2.3", optional = true }
 regex = "1.10.2"
 s2n-tls = {version="^0.3.19",features=["fips"]}
 s2n-tls-tokio = "^0.3.19"

@@ -23,6 +23,7 @@ use efs_proxy::inherited_listener::listener_for;
 use efs_proxy::listen_socket_handoff;
 use efs_proxy::logger;
 use efs_proxy::read_bypass;
+use efs_proxy::shutdown::ShutdownReason;
 use efs_proxy::status_reporter;
 use efs_proxy::thp;
 use efs_proxy::tls::get_tls_config;
@@ -144,7 +145,11 @@ fn main() {
         std::process::exit(1);
     }
 
-    build_runtime(args.worker_threads).block_on(run(args, thp_disable_result));
+    let exit_code = build_runtime(args.worker_threads).block_on(run(args, thp_disable_result));
+    if let Some(code) = exit_code {
+        log::logger().flush();
+        std::process::exit(code);
+    }
 }
 // GRCOV_BEGIN_COVERAGE
 
@@ -201,7 +206,24 @@ fn log_thp_disable_result(result: &io::Result<()>) {
     }
 }
 
-async fn run(args: Args, thp_disable_result: io::Result<()>) {
+/// Exit code when the controller gave up after `max_reconnect_attempts` (EX_TEMPFAIL). efs-proxy
+/// uses it for nothing else, so a supervisor can tell this exit from a crash.
+pub const RECONNECT_ATTEMPTS_EXHAUSTED_EXIT_CODE: i32 = 75;
+
+/// The process exit code for how the controller ended; `None` exits 0.
+fn exit_code_for(
+    controller_result: &Result<Option<ShutdownReason>, tokio::task::JoinError>,
+) -> Option<i32> {
+    match controller_result {
+        Ok(Some(ShutdownReason::ReconnectAttemptsExhausted)) => {
+            Some(RECONNECT_ATTEMPTS_EXHAUSTED_EXIT_CODE)
+        }
+        _ => None,
+    }
+}
+
+/// Runs the proxy until the controller ends or SIGTERM arrives, and returns the exit code.
+async fn run(args: Args, thp_disable_result: io::Result<()>) -> Option<i32> {
     let read_bypass_unavailable;
     let proxy_config = match ProxyConfig::from_path(Path::new(&args.proxy_config_path)) {
         Ok(mut config) => {
@@ -310,19 +332,24 @@ async fn run(args: Args, thp_disable_result: io::Result<()>) {
         ))
     };
 
-    tokio::select! {
-        shutdown_reason = controller_handle => error!("Shutting down. {:?}", shutdown_reason),
+    let exit_code = tokio::select! {
+        shutdown_reason = controller_handle => {
+            error!("Shutting down. {:?}", shutdown_reason);
+            exit_code_for(&shutdown_reason)
+        },
         _ = sigterm_listener.recv() => {
             info!("Received SIGTERM");
             sigterm_cancellation_token.cancel();
+            None
         },
-    }
+    };
     if pid_file_path.exists() {
         match tokio::fs::remove_file(&pid_file_path).await {
             Ok(()) => info!("Removed pid file"),
             Err(e) => error!("Unable to remove pid_file: {e}"),
         }
     }
+    exit_code
 }
 
 async fn write_pid_file(pid_file_path: &Path) -> Result<(), anyhow::Error> {
@@ -355,15 +382,29 @@ fn run_sighup_handler(proxy_config: ProxyConfig, tls_config: Arc<Mutex<TlsConfig
                 .expect("SIGHUP listener stream is closed");
 
             debug!("Received SIGHUP");
-            let mut locked_config = tls_config.lock().await;
-            let mount_address = locked_config.remote_addr.clone();
-            let mount_token = locked_config.endpoint_mount_token.clone();
-            match get_tls_config(&proxy_config, &mount_address, mount_token).await {
-                Ok(config) => *locked_config = config,
-                Err(e) => panic!("Failed to acquire TLS config. {}", e),
+            if let Err(e) = reload_tls_config(&proxy_config, &tls_config).await {
+                error!(
+                    "Failed to reload TLS config, keeping the current one until the next SIGHUP: {:#}",
+                    e
+                );
             }
         }
     });
+}
+
+/// Replace the shared TLS config with one read from the files named in `proxy_config`.
+///
+/// On error the shared config is left unchanged, so new connections keep using the
+/// certificate from the last successful load.
+async fn reload_tls_config(
+    proxy_config: &ProxyConfig,
+    tls_config: &Mutex<TlsConfig>,
+) -> Result<(), anyhow::Error> {
+    let mut locked_config = tls_config.lock().await;
+    let mount_address = locked_config.remote_addr.clone();
+    let mount_token = locked_config.endpoint_mount_token.clone();
+    *locked_config = get_tls_config(proxy_config, &mount_address, mount_token).await?;
+    Ok(())
 }
 
 #[derive(Parser, Debug, Clone)]
@@ -405,6 +446,22 @@ pub struct Args {
 pub mod tests {
 
     use super::*;
+
+    #[tokio::test]
+    async fn exit_code_is_75_only_when_reconnect_attempts_ran_out() {
+        assert_eq!(
+            exit_code_for(&Ok(Some(ShutdownReason::ReconnectAttemptsExhausted))),
+            Some(75)
+        );
+        assert_eq!(
+            exit_code_for(&Ok(Some(ShutdownReason::UnexpectedError))),
+            None
+        );
+        assert_eq!(exit_code_for(&Ok(None)), None);
+
+        let panicked = tokio::spawn(async { panic!("controller panicked") }).await;
+        assert_eq!(exit_code_for(&panicked.map(|()| None)), None);
+    }
 
     /// Build the runtime through the same function `main` uses, and report the
     /// worker count the runtime actually ended up with. Calling `build_runtime`
@@ -731,5 +788,118 @@ pub mod tests {
         let read_pid = tokio::fs::read_to_string(pid_file_path).await?;
         assert_eq!(expected_pid + "\n", read_pid);
         Ok(())
+    }
+
+    /// The test certificate files copied into a temporary directory, and a proxy config
+    /// that points at the copies, so a test can remove and restore them.
+    struct ReloadFixture {
+        _dir: tempfile::TempDir,
+        cert_path: std::path::PathBuf,
+        proxy_config: ProxyConfig,
+    }
+
+    fn reload_fixture() -> ReloadFixture {
+        let dir = tempfile::tempdir().unwrap();
+        let cert_path = dir.path().join("cert.pem");
+        let key_path = dir.path().join("key.pem");
+        std::fs::copy("tests/certs/cert.pem", &cert_path).unwrap();
+        std::fs::copy("tests/certs/key.pem", &key_path).unwrap();
+        let mut proxy_config = efs_proxy::test_utils::get_test_config();
+        proxy_config.nested_config.ca_file = cert_path.to_str().unwrap().to_string();
+        proxy_config.nested_config.client_cert_pem_file = cert_path.to_str().unwrap().to_string();
+        proxy_config.nested_config.client_private_key_pem_file =
+            key_path.to_str().unwrap().to_string();
+        ReloadFixture {
+            _dir: dir,
+            cert_path,
+            proxy_config,
+        }
+    }
+
+    /// A loaded TLS config whose client certificate is replaced by a marker, so a test can
+    /// tell whether a reload replaced it.
+    async fn marked_tls_config(proxy_config: &ProxyConfig) -> Arc<Mutex<TlsConfig>> {
+        let mut tls_config = get_tls_config(
+            proxy_config,
+            &proxy_config.nested_config.mount_target_addr,
+            None,
+        )
+        .await
+        .unwrap();
+        tls_config.client_cert = zeroize::Zeroizing::new(b"marker".to_vec());
+        Arc::new(Mutex::new(tls_config))
+    }
+
+    async fn client_cert(tls_config: &Mutex<TlsConfig>) -> Vec<u8> {
+        tls_config.lock().await.client_cert.to_vec()
+    }
+
+    #[tokio::test]
+    async fn test_failed_reload_keeps_current_tls_config() {
+        let fixture = reload_fixture();
+        let tls_config = marked_tls_config(&fixture.proxy_config).await;
+        std::fs::remove_file(&fixture.cert_path).unwrap();
+
+        let result = reload_tls_config(&fixture.proxy_config, &tls_config).await;
+
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(
+            error.contains("Unable to the CA File"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(b"marker".to_vec(), client_cert(&tls_config).await);
+    }
+
+    #[tokio::test]
+    async fn test_successful_reload_replaces_tls_config() {
+        let fixture = reload_fixture();
+        let tls_config = marked_tls_config(&fixture.proxy_config).await;
+
+        reload_tls_config(&fixture.proxy_config, &tls_config)
+            .await
+            .unwrap();
+
+        assert_ne!(b"marker".to_vec(), client_cert(&tls_config).await);
+    }
+
+    /// Sends SIGHUP to this test process. The handler under test, and the guard listener
+    /// the test installs first, replace the default action, which would end the process.
+    fn send_sighup() {
+        // SAFETY: kill(2) with this process's own pid and a valid signal number.
+        assert_eq!(0, unsafe { libc::kill(libc::getpid(), libc::SIGHUP) });
+    }
+
+    async fn wait_for_client_cert_change(tls_config: &Mutex<TlsConfig>) -> bool {
+        for _ in 0..100 {
+            if client_cert(tls_config).await != b"marker".to_vec() {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(sighup)]
+    async fn test_sighup_handler_reloads_after_a_failed_reload() {
+        let _guard = signal::unix::signal(signal::unix::SignalKind::hangup()).unwrap();
+        let fixture = reload_fixture();
+        let tls_config = marked_tls_config(&fixture.proxy_config).await;
+        let cert_contents = std::fs::read(&fixture.cert_path).unwrap();
+        run_sighup_handler(fixture.proxy_config.clone(), tls_config.clone());
+        // Let the handler task register its listener before the first signal.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        std::fs::remove_file(&fixture.cert_path).unwrap();
+        send_sighup();
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(b"marker".to_vec(), client_cert(&tls_config).await);
+
+        std::fs::write(&fixture.cert_path, cert_contents).unwrap();
+        send_sighup();
+        assert!(
+            wait_for_client_cert_change(&tls_config).await,
+            "the SIGHUP after the failed reload did not reload the TLS config"
+        );
     }
 }

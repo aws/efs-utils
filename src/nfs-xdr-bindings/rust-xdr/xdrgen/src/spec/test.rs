@@ -250,3 +250,21 @@ union foo switch (int x) {
     println!("spec {:?}", s);
     assert!(s.is_ok())
 }
+
+/// Neither fixed-size array decoder builds its array from uninitialized memory.
+#[test]
+fn fixed_arrays_decode_without_uninitialized_memory() {
+    let spec = "struct a { opaque data[15]; int things[10]; };";
+    let mut out = Vec::new();
+    generate("", Cursor::new(spec.as_bytes()), &mut out).expect("generate");
+    let code: String = String::from_utf8(out)
+        .expect("generated code is UTF-8")
+        .split_whitespace()
+        .collect();
+    assert!(
+        code.contains("xdr_codec::unpack_fixed_array(input)"),
+        "{}",
+        code
+    );
+    assert!(!code.contains("uninitialized"), "{}", code);
+}

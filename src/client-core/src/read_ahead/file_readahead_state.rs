@@ -1274,6 +1274,30 @@ impl FileReadAheadState {
             .unwrap_or(0)
     }
 
+    /// The cached ranges and their entries, in offset order, for checking the index at a
+    /// point where no read or eviction is running.
+    #[cfg(all(test, feature = "shuttle"))]
+    pub(crate) fn ranges_for_test(&self) -> Vec<(Range<u64>, Arc<CachedData>)> {
+        let index = self.data_cache.try_read().expect("no task holds the index");
+        index
+            .iter()
+            .map(|(&start, (end, entry))| (start..*end, Arc::clone(entry)))
+            .collect()
+    }
+
+    /// The offsets this file has in the global LRU, in order.
+    #[cfg(all(test, feature = "shuttle"))]
+    pub(crate) fn lru_offsets_for_test(&self) -> Vec<u64> {
+        let lru = self.global_lru.lock().expect("the LRU lock");
+        let mut offsets: Vec<u64> = lru
+            .iter()
+            .filter(|((file, _), _)| *file == self.file_lru_id)
+            .map(|((_, offset), _)| *offset)
+            .collect();
+        offsets.sort_unstable();
+        offsets
+    }
+
     /// Returns true if a range starting at the given offset exists.
     #[cfg(test)]
     pub fn has_range_at(&self, start_offset: u64) -> bool {

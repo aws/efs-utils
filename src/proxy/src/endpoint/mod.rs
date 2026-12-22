@@ -644,6 +644,94 @@ mod tests {
         assert_eq!(locked.endpoint_mount_token, None);
     }
 
+    /// A listener on `ip:port` that never completes a TCP handshake. Its accept queue
+    /// is filled and never drained, so the kernel drops further SYNs, as a host does
+    /// when a route, security group or NACL drops the packets.
+    async fn silent_listener(ip: &str, port: u16) -> (TcpListener, Vec<TcpStream>) {
+        let addr: SocketAddr = format!("{ip}:{port}").parse().unwrap();
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(addr).unwrap();
+        let listener = socket.listen(0).unwrap();
+
+        let mut queued = Vec::new();
+        for _ in 0..16 {
+            match tokio::time::timeout(Duration::from_millis(200), TcpStream::connect(addr)).await {
+                Ok(Ok(stream)) => queued.push(stream),
+                Ok(Err(e)) => panic!("connect to {addr} failed: {e}"),
+                Err(_) => return (listener, queued),
+            }
+        }
+        panic!(
+            "{addr} still completes handshakes after {} queued connections",
+            queued.len()
+        );
+    }
+
+    /// With both addresses reachable, the IPv6 address is dialed first and selected;
+    /// IPv4 is dialed only if IPv6 has not connected within the attempt delay.
+    #[tokio::test]
+    async fn dual_stack_endpoint_selects_working_ipv6() {
+        let ipv6_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = ipv6_listener.local_addr().unwrap().port();
+        let _ipv4_listener = TcpListener::bind(format!("127.0.0.2:{port}"))
+            .await
+            .unwrap();
+        let tls_config = create_test_tls_config();
+        let response = create_test_mount_session(vec![create_test_endpoint(
+            Some("127.0.0.2"),
+            Some("::ffff:127.0.0.1"),
+            port,
+            "selected-token",
+        )]);
+        let deadline = create_deadline(Duration::from_secs(15));
+        let controller = create_test_controller_with_success_finder().await;
+
+        let selected = controller
+            .find_addr_and_update_tls_config_for_endpoint(&response, &tls_config, deadline)
+            .await;
+
+        assert!(selected.is_some());
+        assert_eq!(
+            tls_config.lock().await.remote_addr,
+            format!("[::ffff:127.0.0.1]:{port}")
+        );
+    }
+
+    /// An IPv6 address that never answers does not hold up the connect until its TCP
+    /// probe times out: IPv4 is dialed after the attempt delay and selected.
+    #[tokio::test]
+    async fn dual_stack_endpoint_with_silent_ipv6_selects_ipv4_before_the_probe_timeout() {
+        let ipv4_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = ipv4_listener.local_addr().unwrap().port();
+        let _silent_ipv6 = silent_listener("127.0.0.2", port).await;
+        let tls_config = create_test_tls_config();
+        let response = create_test_mount_session(vec![create_test_endpoint(
+            Some("127.0.0.1"),
+            Some("::ffff:127.0.0.2"),
+            port,
+            "selected-token",
+        )]);
+        let deadline = create_deadline(Duration::from_secs(15));
+        let controller = create_test_controller_with_success_finder().await;
+
+        let started = std::time::Instant::now();
+        let selected = controller
+            .find_addr_and_update_tls_config_for_endpoint(&response, &tls_config, deadline)
+            .await;
+        let elapsed = started.elapsed();
+
+        assert!(selected.is_some());
+        assert_eq!(
+            tls_config.lock().await.remote_addr,
+            format!("127.0.0.1:{port}")
+        );
+        assert!(
+            elapsed < ENDPOINT_TCP_PER_ATTEMPT_TIMEOUT,
+            "selecting IPv4 took {elapsed:?}, as long as the {ENDPOINT_TCP_PER_ATTEMPT_TIMEOUT:?} \
+             TCP probe timeout on the silent IPv6 address"
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn endpoint_connectivity_timeout_returns_false() {
         let addr = "192.0.2.1:9".parse().unwrap();

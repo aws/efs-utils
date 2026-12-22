@@ -3,7 +3,7 @@
 use crate::sync::atomic::{AtomicUsize, Ordering};
 use crate::sync::{Arc, Mutex, MutexGuard, Weak};
 use log::debug;
-use std::mem::{ManuallyDrop, MaybeUninit};
+use std::mem::ManuallyDrop;
 use std::ops::{Deref, DerefMut};
 use std::time::{Duration, Instant};
 
@@ -12,15 +12,14 @@ pub const CHUNK_SIZE: usize = ONE_MB_IN_BYTES;
 
 /// Represents a fixed-size unit of memory allocated on the heap
 pub struct MemoryChunk {
-    /// Pointer to the raw memory
-    ///
-    /// [`MaybeUninit`] is used to avoid the cost of initializing the memory,
-    /// it is expected for the owner to write data before reading from it.
+    /// Pointer to the memory, zeroed when the chunk is created and initialized from then on, so a
+    /// chunk never exposes uninitialized memory. A recycled chunk still holds what its last owner
+    /// wrote; a reader sees only the part it filled.
     ///
     /// [`ManuallyDrop`] is used to allow the memory to be moved to a new chunk
     /// when dropped so that it can be returned to the pool without allocations.
     /// [`MemoryChunk::drop`] guarantees the destructor will be called.
-    data: ManuallyDrop<Box<MaybeUninit<[u8; CHUNK_SIZE]>>>,
+    data: ManuallyDrop<Box<[u8; CHUNK_SIZE]>>,
 
     /// Pointer to the next free [`MemoryChunk`]
     next: Option<Box<MemoryChunk>>,
@@ -33,10 +32,13 @@ pub struct MemoryChunk {
 }
 
 impl MemoryChunk {
-    /// Creates a new [`MemoryChunk`] with uninitialized data.
+    /// Creates a new [`MemoryChunk`] of zeros. Zeroing happens only here, not when a chunk is
+    /// returned to the pool and reused.
     fn new() -> Self {
+        // SAFETY: all-zero bytes are a valid `[u8; CHUNK_SIZE]`.
+        let data = unsafe { Box::<[u8; CHUNK_SIZE]>::new_zeroed().assume_init() };
         Self {
-            data: ManuallyDrop::new(Box::new_uninit()),
+            data: ManuallyDrop::new(data),
             next: None,
             pool: None,
         }
@@ -121,25 +123,15 @@ impl Deref for MemoryChunk {
     type Target = [u8];
 
     /// Returns a slice to the underlying data.
-    ///
-    /// # Safety Contract
-    ///
-    /// The returned slice may reference **uninitialized memory**.
-    /// The caller is assumed to have first written data to the chunk.
     fn deref(&self) -> &Self::Target {
-        unsafe { &*self.data.as_ptr() }
+        &self.data[..]
     }
 }
 
 impl DerefMut for MemoryChunk {
     /// Returns a mutable slice to the underlying data.
-    ///
-    /// # Safety Contract
-    ///
-    /// The returned slice may reference **uninitialized memory**.
-    /// The caller is expected to write data to the chunk before reading.
     fn deref_mut(&mut self) -> &mut Self::Target {
-        unsafe { &mut *self.data.as_mut_ptr() }
+        &mut self.data[..]
     }
 }
 
@@ -481,6 +473,24 @@ mod tests {
             ..Default::default()
         };
         let _ = MemoryPool::new(pool_config);
+    }
+
+    /// Every chunk a pool hands out, pre-allocated or made on demand, starts as zeros.
+    #[test]
+    fn test_new_chunks_are_zeroed() {
+        let pool_config = MemoryPoolConfig {
+            initial_capacity: 1,
+            min_capacity: 1,
+            ..Default::default()
+        };
+        let pool = MemoryPool::new(pool_config);
+
+        let chunks = pool.consume(2);
+        assert_eq!(chunks.len(), 2, "one pre-allocated, one made on demand");
+        for chunk in &chunks {
+            assert_eq!(chunk.len(), CHUNK_SIZE);
+            assert!(chunk.iter().all(|&b| b == 0));
+        }
     }
 
     #[test]

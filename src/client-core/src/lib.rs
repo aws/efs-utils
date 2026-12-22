@@ -28,6 +28,7 @@ pub mod aws;
 pub mod config;
 pub mod config_parser;
 pub mod error;
+pub mod live_handoff;
 #[cfg(feature = "read-bypass")]
 pub mod memory;
 pub mod proxy_identifier;

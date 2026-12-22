@@ -17,6 +17,7 @@ use crate::{
     connections::ProxyStream,
     controller::Event,
     domain::{ClientSocketReader, ServerSocketReader},
+    live_handoff::HandoffRuntime,
     proxy_task::{ConnectionMessage, ProxyTask},
     rpc::rpc::RpcBatch,
     shutdown::ShutdownHandle,
@@ -31,6 +32,9 @@ pub struct Proxy<S> {
     // we want to keep a copy of NfsServerSocket reader
     // it will be cloned / reused during new connections creation
     pub server_socket_reader: Box<dyn ServerSocketReader<S>>,
+    // Set when the incarnation runs on the live handoff data path; server connections are then
+    // legs of the runtime's bundles rather than entries of `partition_senders`.
+    handoff: Option<Arc<HandoffRuntime<S>>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -66,10 +70,31 @@ impl<S: ProxyStream> Proxy<S> {
             phantom: PhantomData,
             proxy_config,
             server_socket_reader,
+            handoff: None,
         }
     }
 
+    pub(crate) fn set_handoff(&mut self, handoff: Arc<HandoffRuntime<S>>) {
+        self.handoff = Some(handoff);
+    }
+
+    /// The live handoff runtime, if this incarnation can be handed off.
+    pub fn handoff(&self) -> Option<&Arc<HandoffRuntime<S>>> {
+        self.handoff.as_ref()
+    }
+
+    /// Whether a live handoff is in progress, during which connections are not added.
+    pub fn handoff_in_progress(&self) -> bool {
+        self.handoff
+            .as_ref()
+            .is_some_and(|h| h.board.handoff_in_progress())
+    }
+
     pub async fn add_connection(&self, stream: S, conn_reader: Box<dyn ServerSocketReader<S>>) {
+        if let Some(handoff) = &self.handoff {
+            handoff.add_unprobed_connection(stream);
+            return;
+        }
         let conn = Proxy::create_connection(stream, conn_reader, self.shutdown.clone());
         let mut f = self.partition_senders.lock().await;
         f.push(conn);
@@ -100,6 +125,9 @@ impl<S: ProxyStream> Proxy<S> {
 
     #[cfg(test)]
     pub async fn get_num_connections(&self) -> usize {
+        if let Some(handoff) = &self.handoff {
+            return handoff.board.leg_count(handoff.board.active_bundle());
+        }
         self.partition_senders.lock().await.len()
     }
 }

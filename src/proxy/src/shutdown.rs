@@ -9,6 +9,8 @@ pub enum ShutdownReason {
     Unmount,
     FrameSizeExceeded,
     FrameSizeTooSmall,
+    // max_reconnect_attempts consecutive reconnects failed after the proxy had connected.
+    ReconnectAttemptsExhausted,
 }
 
 #[derive(Clone)]

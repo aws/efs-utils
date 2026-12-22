@@ -16,8 +16,9 @@ import efs_utils_common.proxy as proxy
 
 try:
     import ConfigParser
+    from ConfigParser import NoOptionError
 except ImportError:
-    from configparser import ConfigParser
+    from configparser import ConfigParser, NoOptionError
 
 AP_ID = "fsap-beefdead"
 FS_ID = "fs-deadbeef"
@@ -189,6 +190,11 @@ def test_bootstrap_proxy_state_file_nonexistent_dir(mocker, tmpdir):
             and field == "source"
         ):
             return CLIENT_SOURCE
+        elif (
+            section == efs_utils_common.constants.CONFIG_SECTION
+            and field == "client_key_type"
+        ):
+            raise NoOptionError(field, section)
         else:
             raise ValueError("Unexpected arguments")
 
@@ -246,6 +252,11 @@ def test_bootstrap_proxy_cert_created_tls_mount(mocker, tmpdir):
             and field == "source"
         ):
             return CLIENT_SOURCE
+        elif (
+            section == efs_utils_common.constants.CONFIG_SECTION
+            and field == "client_key_type"
+        ):
+            raise NoOptionError(field, section)
         else:
             raise ValueError("Unexpected arguments")
 
@@ -289,7 +300,9 @@ def test_bootstrap_proxy_persists_credential_expiration_for_iam_mount(mocker, tm
         "efs_utils_common.proxy._efs_proxy_bin", return_value="/usr/bin/efs-proxy"
     )
     pk_path = os.path.join(str(tmpdir), "privateKey.pem")
-    mocker.patch("efs_utils_common.proxy.get_private_key_path", return_value=pk_path)
+    mocker.patch(
+        "efs_utils_common.certificate_utils.get_private_key_path", return_value=pk_path
+    )
 
     expiration = "2026-08-06T00:38:37Z"  # whole-second ISO-8601 shape IMDS returns
     mocker.patch(
@@ -354,7 +367,7 @@ def test_bootstrap_proxy_records_fips_choice_for_iam_mount(
         "efs_utils_common.proxy.is_ocsp_enabled": False,
         "efs_utils_common.proxy.create_certificate": "dummytime",
         "efs_utils_common.proxy._efs_proxy_bin": "/usr/bin/efs-proxy",
-        "efs_utils_common.proxy.get_private_key_path": os.path.join(
+        "efs_utils_common.certificate_utils.get_private_key_path": os.path.join(
             str(tmpdir),
             "privateKey.pem",
         ),
@@ -419,7 +432,9 @@ def test_bootstrap_proxy_drops_malformed_credential_expiration(mocker, tmpdir, c
         "efs_utils_common.proxy._efs_proxy_bin", return_value="/usr/bin/efs-proxy"
     )
     pk_path = os.path.join(str(tmpdir), "privateKey.pem")
-    mocker.patch("efs_utils_common.proxy.get_private_key_path", return_value=pk_path)
+    mocker.patch(
+        "efs_utils_common.certificate_utils.get_private_key_path", return_value=pk_path
+    )
 
     mocker.patch(
         "efs_utils_common.proxy.get_aws_security_credentials",
@@ -476,7 +491,9 @@ def test_bootstrap_proxy_no_expiration_logs_debug(mocker, tmpdir, caplog):
         "efs_utils_common.proxy._efs_proxy_bin", return_value="/usr/bin/efs-proxy"
     )
     pk_path = os.path.join(str(tmpdir), "privateKey.pem")
-    mocker.patch("efs_utils_common.proxy.get_private_key_path", return_value=pk_path)
+    mocker.patch(
+        "efs_utils_common.certificate_utils.get_private_key_path", return_value=pk_path
+    )
 
     mocker.patch(
         "efs_utils_common.proxy.get_aws_security_credentials",
@@ -550,6 +567,11 @@ def test_bootstrap_proxy_cert_not_created_non_tls_mount(mocker, tmpdir):
             and field == "source"
         ):
             return CLIENT_SOURCE
+        elif (
+            section == efs_utils_common.constants.CONFIG_SECTION
+            and field == "client_key_type"
+        ):
+            raise NoOptionError(field, section)
         else:
             raise ValueError("Unexpected arguments")
 
@@ -1209,3 +1231,66 @@ def test_bootstrap_proxy_does_not_hand_over_to_a_disabled_watchdog(mocker, tmpdi
     _bootstrap(mocker, str(tmpdir))
 
     handoff_mock.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "configured,key_type,key_file",
+    [
+        (None, "rsa3072", "privateKey.pem"),
+        ("rsa3072", "rsa3072", "privateKey.pem"),
+        ("p384", "p384", "privateKey-p384.pem"),
+        ("mldsa65", "rsa3072", "privateKey.pem"),
+    ],
+)
+def test_bootstrap_proxy_records_client_key_of_configured_type(
+    mocker, tmpdir, configured, key_type, key_file
+):
+    # The state file's privateKey is the key the tunnel loads, and the one the watchdog renews the certificate with.
+    write_config_mock = setup_mocks_without_popen(mocker)
+    write_state_mock = mocker.patch(
+        "efs_utils_common.proxy.write_tunnel_state_file", return_value="~mocktempfile"
+    )
+    mocker.patch(
+        "efs_utils_common.proxy.get_mount_specific_filename", return_value=DNS_NAME
+    )
+    mocker.patch("efs_utils_common.proxy.get_target_region", return_value=REGION)
+    mocker.patch("efs_utils_common.proxy.is_ocsp_enabled", return_value=False)
+    create_certificate_mock = mocker.patch(
+        "efs_utils_common.proxy.create_certificate", return_value="dummytime"
+    )
+    mocker.patch(
+        "efs_utils_common.proxy._efs_proxy_bin", return_value="/usr/bin/efs-proxy"
+    )
+    pk_path = os.path.join(str(tmpdir), "privateKey.pem")
+    mocker.patch(
+        "efs_utils_common.certificate_utils.get_private_key_path", return_value=pk_path
+    )
+
+    def config_get_side_effect(section, field):
+        if field == "client_key_type":
+            if configured is None:
+                raise NoOptionError(field, section)
+            return configured
+        return "info"
+
+    MOCK_CONFIG.get.side_effect = config_get_side_effect
+    MOCK_CONFIG.getboolean.return_value = True
+
+    try:
+        with proxy.bootstrap_proxy(
+            MOCK_CONFIG,
+            INIT_SYSTEM,
+            DNS_NAME,
+            FS_ID,
+            MOUNT_POINT,
+            {"accesspoint": AP_ID, "tls": None},
+            str(tmpdir),
+        ):
+            pass
+    except OSError:
+        pass
+
+    assert create_certificate_mock.call_args.kwargs["key_type"] == key_type
+    cert_details = write_state_mock.call_args.kwargs["cert_details"]
+    assert cert_details["privateKey"] == os.path.join(str(tmpdir), key_file)
+    assert write_config_mock.called

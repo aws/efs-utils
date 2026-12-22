@@ -8,6 +8,7 @@
 
 import logging
 import os
+import shlex
 import subprocess
 import sys
 
@@ -92,19 +93,28 @@ def find_command_path(command, install_method):
         )
 
 
+def format_command(cmd):
+    """Render an argument list as one shell-quoted string, for log and error messages."""
+    return " ".join(shlex.quote(arg) for arg in cmd)
+
+
 def subprocess_call(cmd, error_message):
-    """Helper method to run shell openssl command and to handle response error messages"""
+    """Run an openssl command and handle its error messages.
+
+    `cmd` is an argument list, passed to Popen as is. Paths in it come from the mountpoint and may
+    contain whitespace or start with '-', so the command is never built as a string and split.
+    """
     retry_times = 3
     for retry in range(retry_times):
         process = subprocess.Popen(
-            cmd.split(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True
+            list(cmd), stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True
         )
         output, err = process.communicate()
         rc = process.poll()
         if rc != 0:
             logging.error(
                 'Command %s failed, rc=%s, stdout="%s", stderr="%s"'
-                % (cmd, rc, output, err),
+                % (format_command(cmd), rc, output, err),
                 exc_info=True,
             )
             try:

@@ -15,7 +15,7 @@ use crate::{
 };
 
 /// How long closing a connection waits for the TLS close_notify (and FIN) to be written before dropping it anyway.
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+pub(crate) const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub struct ConnectionTask<S> {
     stream: S,
@@ -142,7 +142,9 @@ mod tests {
 
     use super::ConnectionTask;
     use crate::{
-        domain::ServerSocketReader, rpc::rpc::RpcBatch, shutdown::ShutdownHandle,
+        domain::ServerSocketReader,
+        rpc::rpc::RpcBatch,
+        shutdown::{ShutdownHandle, ShutdownReason},
         test_utils::create_tcp_stream,
     };
 
@@ -155,6 +157,10 @@ mod tests {
         async fn run(&mut self, mut read_half: ReadHalf<TcpStream>, _shutdown: ShutdownHandle) {
             let mut buf = [0u8; 1024];
             while matches!(read_half.read(&mut buf).await, Ok(n) if n > 0) {}
+        }
+
+        async fn process_batch(&mut self, _batch: RpcBatch) -> Result<(), ShutdownReason> {
+            Ok(())
         }
 
         fn get_domain(&self) -> &'static str {

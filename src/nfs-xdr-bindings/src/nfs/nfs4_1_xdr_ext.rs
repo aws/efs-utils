@@ -326,6 +326,25 @@ impl Drop for entry4 {
     }
 }
 
+impl Clone for entry4 {
+    fn clone(&self) -> Self {
+        let copy_of = |e: &entry4| entry4 {
+            cookie: e.cookie,
+            name: e.name.clone(),
+            attrs: e.attrs.clone(),
+            nextentry: None,
+        };
+        let mut head = copy_of(self);
+        let mut tail = &mut head.nextentry;
+        let mut cur = self.nextentry.as_deref();
+        while let Some(e) = cur {
+            tail = &mut tail.insert(Box::new(copy_of(e))).nextentry;
+            cur = e.nextentry.as_deref();
+        }
+        head
+    }
+}
+
 impl<Out: xdr_codec::Write> xdr_codec::Pack<Out> for entry4 {
     fn pack(&self, out: &mut Out) -> xdr_codec::Result<usize> {
         let mut sz = 0;
@@ -694,6 +713,39 @@ mod tests {
                 let mut repacked = Vec::new();
                 unpacked.pack(&mut repacked).expect("Repacking failed");
                 assert!(repacked == buffer, "repacked bytes differ");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn test_entry4_clone_matches_original() {
+        for n in [1, 2, 100] {
+            let list = dirlist4 {
+                entries: entry_chain(n),
+                eof: true,
+            };
+            assert_eq!(list.clone(), list);
+        }
+    }
+
+    #[test]
+    fn test_entry4_deep_chain_clone_on_small_stack() {
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let list = dirlist4 {
+                    entries: entry_chain(100_000),
+                    eof: true,
+                };
+                let mut buffer = Vec::new();
+                list.pack(&mut buffer).expect("Packing failed");
+                let cloned = list.clone();
+                drop(list);
+                let mut cloned_buffer = Vec::new();
+                cloned.pack(&mut cloned_buffer).expect("Packing failed");
+                assert!(cloned_buffer == buffer, "cloned bytes differ");
             })
             .unwrap()
             .join()

@@ -391,6 +391,8 @@ pub async fn make_test_controller(
         last_reachability_emit_at: None,
         reachability_emit_period: emit_period,
         consecutive_connect_failures: 0,
+        unanswered_hellos: 0,
+        has_connected: false,
         peer_verifier: |_, _| crate::peer_owner::PeerVerdict::Admit,
     }
 }
@@ -476,6 +478,8 @@ pub async fn make_signaling_controller_with(
         last_reachability_emit_at: None,
         reachability_emit_period: Duration::from_secs(1),
         consecutive_connect_failures: 0,
+        unanswered_hellos: 0,
+        has_connected: false,
         peer_verifier: |_, _| crate::peer_owner::PeerVerdict::Admit,
     };
     (addr, controller, rx, status_requester)

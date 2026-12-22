@@ -33,8 +33,11 @@ use tokio::sync::Mutex;
 use tokio::{io::ReadHalf, sync::mpsc};
 
 use crate::{
-    connections::ProxyStream, proxy_task::ConnectionMessage, rpc::rpc::RpcBatch,
-    rpc::rpc_error::RpcParseError, shutdown::ShutdownHandle,
+    connections::ProxyStream,
+    proxy_task::ConnectionMessage,
+    rpc::rpc::RpcBatch,
+    rpc::rpc_error::RpcParseError,
+    shutdown::{ShutdownHandle, ShutdownReason},
 };
 
 pub trait Parser<DomainType, ErrorType> {
@@ -71,6 +74,10 @@ pub trait ClientSocketReader: Send + Sync {
 #[async_trait]
 pub trait ServerSocketReader<S: ProxyStream>: DynClone + Send + Sync {
     async fn run(&mut self, server_read_half: ReadHalf<S>, shutdown: ShutdownHandle);
+
+    /// Handles one batch read from a server connection by a caller that owns the read loop. An
+    /// error is the reason the connection must stop, as `run` would report it.
+    async fn process_batch(&mut self, batch: RpcBatch) -> Result<(), ShutdownReason>;
 
     #[cfg(test)]
     fn get_domain(&self) -> &'static str;

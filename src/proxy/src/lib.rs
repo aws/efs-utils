@@ -11,7 +11,8 @@
 // `crate::utils::*`, `crate::error::*`, `crate::awsfile_prot::*`). `memory`
 // and `read_ahead` exist only with the `read-bypass` feature.
 pub use efs_client_core::{
-    aws, awsfile_prot, config, config_parser, error, proxy_identifier, utils,
+    aws, awsfile_prot, config, config_parser, error, live_handoff::prot as live_handoff_prot,
+    proxy_identifier, utils,
 };
 #[cfg(feature = "read-bypass")]
 pub use efs_client_core::{memory, read_ahead};
@@ -36,6 +37,7 @@ mod endpoint;
 mod endpoint;
 pub mod inherited_listener;
 pub mod listen_socket_handoff;
+pub mod live_handoff;
 pub mod log_encoder;
 pub mod logger;
 pub mod nfs;

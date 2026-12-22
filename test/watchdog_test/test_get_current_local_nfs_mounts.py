@@ -207,3 +207,32 @@ def test_local_nfs_mount_noresvport(tmpdir):
 
     assert 1 == len(mounts)
     assert "mnt.12345" in mounts
+
+
+def test_local_nfs_mount_with_escaped_mountpoint(tmpdir):
+    # The kernel writes a space in /proc/mounts as \040, a tab as \011 and a backslash as \134.
+    mount_file = _create_mount_file(
+        tmpdir,
+        [
+            MOUNT_FMT_LINE.format(
+                address="127.0.0.1",
+                mountpoint="/mnt/my\\040data\\011x\\134y",
+                fs_type="nfs4",
+                options=DEFAULT_OPTS,
+            )
+        ],
+    )
+
+    mounts = watchdog.get_current_local_nfs_mounts(mount_file)
+
+    assert ["mnt.my data\tx\\y.12345"] == list(mounts.keys())
+    assert "/mnt/my data\tx\\y" == mounts["mnt.my data\tx\\y.12345"].mountpoint
+
+
+def test_unescape_proc_mounts_field_leaves_other_text_alone():
+    assert "/mnt/efs" == watchdog.unescape_proc_mounts_field("/mnt/efs")
+    assert "/mnt/a b -help" == watchdog.unescape_proc_mounts_field(
+        "/mnt/a\\040b\\040-help"
+    )
+    # A backslash not followed by three octal digits is not an escape.
+    assert "/mnt/a\\9b" == watchdog.unescape_proc_mounts_field("/mnt/a\\9b")

@@ -11,7 +11,7 @@ import os
 import pwd
 import re
 
-VERSION = "4.0.1"
+VERSION = "4.0.2"
 
 AMAZON_LINUX_2_RELEASE_ID = "Amazon Linux release 2 (Karoo)"
 AMAZON_LINUX_2_PRETTY_NAME = "Amazon Linux 2"
@@ -87,6 +87,25 @@ LOG_FILE = "mount.log"
 STATE_FILE_DIR = "/var/run/efs"
 
 PRIVATE_KEY_FILE = "/etc/amazon/efs/privateKey.pem"
+# Client private key types, selected by the client_key_type option, mapped to their openssl genpkey arguments.
+# The RSA key uses PRIVATE_KEY_FILE, which every efs-utils release reads. Each other type has its own file
+# (privateKey-<type>.pem), so a rollback to an older release never finds a non-RSA key at PRIVATE_KEY_FILE.
+# ec_param_enc:named_curve is required: OpenSSL 1.0.2 (Amazon Linux 2) otherwise writes the curve as explicit
+# parameters, which TLS libraries reject.
+CLIENT_KEY_TYPE_RSA3072 = "rsa3072"
+CLIENT_KEY_TYPE_P384 = "p384"
+DEFAULT_CLIENT_KEY_TYPE = CLIENT_KEY_TYPE_RSA3072
+CLIENT_KEY_GENPKEY_ARGS = {
+    CLIENT_KEY_TYPE_RSA3072: ["-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:3072"],
+    CLIENT_KEY_TYPE_P384: [
+        "-algorithm",
+        "EC",
+        "-pkeyopt",
+        "ec_paramgen_curve:P-384",
+        "-pkeyopt",
+        "ec_param_enc:named_curve",
+    ],
+}
 DATE_ONLY_FORMAT = "%Y%m%d"
 SIGV4_DATETIME_FORMAT = "%Y%m%dT%H%M%SZ"
 CERT_DATETIME_FORMAT = "%y%m%d%H%M%SZ"

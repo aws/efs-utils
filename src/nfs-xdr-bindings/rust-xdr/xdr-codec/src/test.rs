@@ -4,7 +4,7 @@
 use std::io::Cursor;
 use super::{Error, ErrorKind, Pack, Unpack, Opaque,
             pack_flex, pack_opaque_flex, pack_string, pack_array, pack_opaque_array,
-            unpack_array, unpack_opaque_array, unpack_string, unpack_flex, unpack_opaque_flex};
+            unpack_array, unpack_fixed_array, unpack_opaque_array, unpack_string, unpack_flex, unpack_opaque_flex};
 
 
 #[cfg(feature = "bytecodec")]
@@ -613,6 +613,26 @@ fn basic_array() {
         assert_eq!(bsz, 4*4);
         assert_eq!(vec![0x11,0x22,0x33,0x00], b);
     }
+}
+
+#[test]
+fn fixed_array_by_value() {
+    let wire = vec![0x00, 0x00, 0x00, 0x01, b'a', 0x00, 0x00, 0x00,
+                    0x00, 0x00, 0x00, 0x02, b'b', b'c', 0x00, 0x00];
+    let mut input = Cursor::new(wire);
+    let (array, sz): ([String; 2], usize) = unpack_fixed_array(&mut input).expect("unpack_fixed_array");
+    assert_eq!(array, [String::from("a"), String::from("bc")]);
+    assert_eq!(sz, 16);
+}
+
+#[test]
+fn fixed_array_cut_short() {
+    // The second string's length is cut short: the first is decoded, then dropped with the error.
+    let wire = vec![0x00, 0x00, 0x00, 0x01, b'a', 0x00, 0x00, 0x00,
+                    0x00, 0x00];
+    let mut input = Cursor::new(wire);
+    let res: Result<([String; 2], usize), Error> = unpack_fixed_array(&mut input);
+    assert!(res.is_err());
 }
 
 #[test]

@@ -27,7 +27,11 @@ from efs_utils_common.aws_credentials import (
     get_aws_security_credentials,
     is_valid_credentials_expiration,
 )
-from efs_utils_common.certificate_utils import create_certificate, get_private_key_path
+from efs_utils_common.certificate_utils import (
+    create_certificate,
+    get_client_key_type,
+    get_private_key_path_for_type,
+)
 from efs_utils_common.config_utils import (
     get_boolean_config_item_value,
     get_config_file_path,
@@ -1277,6 +1281,7 @@ def bootstrap_proxy(
             # common name for certificate signing request is max 64 characters
             cert_details["commonName"] = socket.gethostname()[0:64]
             cert_details["region"] = region
+            key_type = get_client_key_type(config)
             cert_details["certificateCreationTime"] = create_certificate(
                 config,
                 cert_details["mountStateDir"],
@@ -1287,11 +1292,17 @@ def bootstrap_proxy(
                 ap_id,
                 client_info,
                 base_path=state_file_dir,
+                key_type=key_type,
             )
             cert_details["certificate"] = os.path.join(
                 state_file_dir, cert_details["mountStateDir"], "certificate.pem"
             )
-            cert_details["privateKey"] = get_private_key_path()
+            # The watchdog renews the certificate with this key, so the mount keeps its key type even if
+            # client_key_type changes later.
+            cert_details["privateKey"] = get_private_key_path_for_type(key_type)
+            logging.info(
+                "Using %s client private key %s", key_type, cert_details["privateKey"]
+            )
             cert_details["fsId"] = fs_id
 
         if not os.path.exists(state_file_dir):

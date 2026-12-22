@@ -1,19 +1,16 @@
 use aws_credential_types::provider::ProvideCredentials;
-use aws_sigv4::http_request::{sign, SignableBody, SignableRequest, SigningSettings};
-use aws_sigv4::sign::v4::SigningParams;
-use aws_smithy_runtime_api::client::identity::Identity;
-use http_body_util::{BodyExt, Full};
-use hyper::body::Bytes;
-use hyper::{Method, Request, Response, StatusCode};
-use hyper_rustls::HttpsConnectorBuilder;
-use hyper_util::client::legacy::Client;
-use hyper_util::rt::TokioExecutor;
+use aws_sdk_efs::config::SharedHttpClient;
+use aws_sdk_efs::error::{DisplayErrorContext, ProvideErrorMetadata, SdkError};
+use aws_smithy_http_client::tls::{rustls_provider::CryptoMode, Provider};
+use aws_smithy_types::retry::RetryConfig;
+use aws_smithy_types::timeout::TimeoutConfig;
+use aws_smithy_types::DateTime;
+use http::StatusCode;
 use log::{debug, info, warn};
-use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 use thiserror::Error;
 use tokio::time::sleep;
 
@@ -23,19 +20,6 @@ use crate::aws::create_mount_session::{
 use crate::aws::credentials::get_aws_config_loader;
 use crate::aws::sni::conn_id_from_token;
 use crate::config_parser::{ProxyConfig, S3FILES_SERVICE_TYPE};
-
-/// Characters that must be percent-encoded in a URI path segment per RFC 3986.
-/// This encodes `:`, `/`, `?`, `#`, `[`, `]`, `@`, and other gen-delims/sub-delims
-/// that are not valid unencoded in a path segment.
-const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &CONTROLS
-    .add(b' ')
-    .add(b':')
-    .add(b'/')
-    .add(b'?')
-    .add(b'#')
-    .add(b'[')
-    .add(b']')
-    .add(b'@');
 
 #[derive(Debug, Error)]
 pub enum CreateMountSessionError {
@@ -174,6 +158,8 @@ impl fmt::Display for IpAddressFamily {
 
 const MAX_RETRIES: u32 = 3;
 const INITIAL_BACKOFF_MS: u64 = 100;
+/// Bounds one attempt: connect, TLS handshake, request and response.
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A `CreateMountSession` call, independent of efs-proxy's `ProxyConfig` so that
 /// callers without one can drive the API.
@@ -254,14 +240,33 @@ pub async fn create_mount_session(
     create_mount_session_with_credentials(&request, &credentials).await
 }
 
-/// Build, sign and send `CreateMountSession` with caller-supplied credentials,
-/// under the same retry policy as [`create_mount_session`].
+/// Send `CreateMountSession` with caller-supplied credentials, under the same
+/// retry policy as [`create_mount_session`].
 pub async fn create_mount_session_with_credentials(
     request: &MountSessionRequest,
     credentials: &aws_credential_types::Credentials,
 ) -> Result<CreateMountSessionResponse, CreateMountSessionError> {
-    // The endpoint is resolved from the target region (partition, FIPS, dual-stack)
-    // unless efs-utils passed an explicit override.
+    let http_client = https_client(request.endpoint_options.use_fips);
+    create_mount_session_with_http_client(request, credentials, http_client).await
+}
+
+/// HTTPS client on the AWS-LC TLS provider, FIPS-validated in FIPS mode.
+fn https_client(use_fips: bool) -> SharedHttpClient {
+    let crypto_mode = if use_fips {
+        CryptoMode::AwsLcFips
+    } else {
+        CryptoMode::AwsLc
+    };
+    aws_smithy_http_client::Builder::new()
+        .tls_provider(Provider::Rustls(crypto_mode))
+        .build_https()
+}
+
+async fn create_mount_session_with_http_client(
+    request: &MountSessionRequest,
+    credentials: &aws_credential_types::Credentials,
+    http_client: SharedHttpClient,
+) -> Result<CreateMountSessionResponse, CreateMountSessionError> {
     let endpoint_url = create_mount_session_endpoint(
         request.service_api_endpoint_url.as_deref().unwrap_or(""),
         &request.service_type,
@@ -270,93 +275,174 @@ pub async fn create_mount_session_with_credentials(
     )
     .await
     .map_err(|e| CreateMountSessionError::Endpoint(e.to_string()))?;
+    // The response carries mount tokens, so it is only fetched over TLS.
+    if !endpoint_url.starts_with("https://") {
+        return Err(CreateMountSessionError::Endpoint(format!(
+            "CreateMountSession endpoint must use https: {endpoint_url}"
+        )));
+    }
     debug!(
         "Using CreateMountSession endpoint {} for region {}",
         endpoint_url, request.region
     );
 
-    let fs_id = request.file_system_id.as_str();
-    let client_az = request.client_az.as_deref();
-    let network_origin = request.network_origin.as_deref();
-
-    let (url, body, service_name) = if request.service_type == S3FILES_SERVICE_TYPE {
-        build_s3files_request(&endpoint_url, fs_id, client_az, network_origin)?
-    } else {
-        build_efs_request(&endpoint_url, fs_id, client_az, network_origin)?
-    };
-
-    call_with_retries(
-        &url,
-        &body,
-        &request.region,
-        credentials,
-        service_name,
-        fs_id,
-    )
-    .await
+    let client = MountSessionClient::new(request, credentials, endpoint_url, http_client);
+    call_with_retries(&client, request).await
 }
 
-fn build_efs_request(
-    endpoint_url: &str,
-    fs_id: &str,
-    client_az: Option<&str>,
-    network_origin: Option<&str>,
-) -> Result<(String, Vec<u8>, &'static str), CreateMountSessionError> {
-    let mut request = serde_json::Map::new();
-    request.insert("FileSystemId".to_string(), fs_id.into());
-    if let Some(az) = client_az {
-        request.insert("PreferredAvailabilityZoneId".to_string(), az.into());
-    }
-    if let Some(origin) = network_origin {
-        request.insert("NetworkOrigin".to_string(), origin.into());
-    }
-    let body = serde_json::to_vec(&serde_json::Value::Object(request))
-        .map_err(|e| CreateMountSessionError::Parse(e.to_string()))?;
-
-    let encoded_fs_id = utf8_percent_encode(fs_id, PATH_SEGMENT_ENCODE_SET).to_string();
-    let url = format!(
-        "{}/2015-02-01/file-systems/{}/mount-sessions",
-        endpoint_url.trim_end_matches('/'),
-        encoded_fs_id
-    );
-
-    Ok((url, body, "elasticfilesystem"))
+/// SDK client for the service that owns the file system. It sends one attempt
+/// per call; [`call_with_retries`] retries.
+enum MountSessionClient {
+    Efs(aws_sdk_efs::Client),
+    S3Files(aws_sdk_s3files::Client),
 }
 
-fn build_s3files_request(
-    endpoint_url: &str,
-    fs_id: &str,
-    client_az: Option<&str>,
-    network_origin: Option<&str>,
-) -> Result<(String, Vec<u8>, &'static str), CreateMountSessionError> {
-    let mut request = serde_json::Map::new();
-    request.insert("fileSystemId".to_string(), fs_id.into());
-    if let Some(az) = client_az {
-        request.insert("preferredAvailabilityZoneId".to_string(), az.into());
+impl MountSessionClient {
+    fn new(
+        request: &MountSessionRequest,
+        credentials: &aws_credential_types::Credentials,
+        endpoint_url: String,
+        http_client: SharedHttpClient,
+    ) -> Self {
+        let timeout_config = TimeoutConfig::builder()
+            .operation_attempt_timeout(ATTEMPT_TIMEOUT)
+            .build();
+        if request.service_type == S3FILES_SERVICE_TYPE {
+            let config = aws_sdk_s3files::Config::builder()
+                .behavior_version(aws_sdk_s3files::config::BehaviorVersion::latest())
+                .region(aws_sdk_s3files::config::Region::new(request.region.clone()))
+                .credentials_provider(credentials.clone())
+                .endpoint_url(endpoint_url)
+                .http_client(http_client)
+                .retry_config(RetryConfig::disabled())
+                .timeout_config(timeout_config)
+                .build();
+            Self::S3Files(aws_sdk_s3files::Client::from_conf(config))
+        } else {
+            let config = aws_sdk_efs::Config::builder()
+                .behavior_version(aws_sdk_efs::config::BehaviorVersion::latest())
+                .region(aws_sdk_efs::config::Region::new(request.region.clone()))
+                .credentials_provider(credentials.clone())
+                .endpoint_url(endpoint_url)
+                .http_client(http_client)
+                .retry_config(RetryConfig::disabled())
+                .timeout_config(timeout_config)
+                .build();
+            Self::Efs(aws_sdk_efs::Client::from_conf(config))
+        }
     }
-    if let Some(origin) = network_origin {
-        request.insert("networkOrigin".to_string(), origin.into());
+
+    async fn send(
+        &self,
+        request: &MountSessionRequest,
+    ) -> Result<CreateMountSessionResponse, CreateMountSessionError> {
+        let client_az = request.client_az.clone();
+        let network_origin = request.network_origin.as_deref();
+        match self {
+            Self::Efs(client) => {
+                let output = client
+                    .create_mount_session()
+                    .file_system_id(&request.file_system_id)
+                    .set_preferred_availability_zone_id(client_az)
+                    .set_network_origin(network_origin.map(aws_sdk_efs::types::NetworkOrigin::from))
+                    .send()
+                    .await
+                    .map_err(sdk_error)?;
+                mount_session_response(
+                    output.file_system_id,
+                    output.preferred_availability_zone_id,
+                    output.endpoints,
+                    |e| {
+                        endpoint(
+                            e.availability_zone_id,
+                            e.ipv4_address,
+                            e.ipv6_address,
+                            Some(e.port),
+                            e.mount_token,
+                            e.issued_at,
+                        )
+                    },
+                )
+            }
+            Self::S3Files(client) => {
+                let output = client
+                    .create_mount_session()
+                    .file_system_id(&request.file_system_id)
+                    .set_preferred_availability_zone_id(client_az)
+                    .set_network_origin(
+                        network_origin.map(aws_sdk_s3files::types::NetworkOrigin::from),
+                    )
+                    .send()
+                    .await
+                    .map_err(sdk_error)?;
+                mount_session_response(
+                    output.file_system_id,
+                    output.preferred_availability_zone_id,
+                    output.endpoints,
+                    |e| {
+                        endpoint(
+                            e.availability_zone_id,
+                            e.ipv4_address,
+                            e.ipv6_address,
+                            e.port,
+                            e.mount_token,
+                            e.issued_at,
+                        )
+                    },
+                )
+            }
+        }
     }
-    let body = serde_json::to_vec(&serde_json::Value::Object(request))
-        .map_err(|e| CreateMountSessionError::Parse(e.to_string()))?;
+}
 
-    let encoded_fs_id = utf8_percent_encode(fs_id, PATH_SEGMENT_ENCODE_SET).to_string();
-    let url = format!(
-        "{}/file-systems/{}/mount-sessions",
-        endpoint_url.trim_end_matches('/'),
-        encoded_fs_id
-    );
+fn required<T>(value: Option<T>, field: &str) -> Result<T, CreateMountSessionError> {
+    value.ok_or_else(|| CreateMountSessionError::Parse(format!("response is missing {field}")))
+}
 
-    Ok((url, body, "s3files"))
+fn mount_session_response<T>(
+    file_system_id: Option<String>,
+    preferred_availability_zone_id: Option<String>,
+    endpoints: Option<Vec<T>>,
+    to_endpoint: impl Fn(T) -> Result<Endpoint, CreateMountSessionError>,
+) -> Result<CreateMountSessionResponse, CreateMountSessionError> {
+    Ok(CreateMountSessionResponse {
+        file_system_id: required(file_system_id, "file system id")?,
+        preferred_availability_zone_id,
+        endpoints: required(endpoints, "endpoints")?
+            .into_iter()
+            .map(to_endpoint)
+            .collect::<Result<_, _>>()?,
+    })
+}
+
+/// Every field except the two addresses is required, and the port must be a
+/// usable TCP port.
+fn endpoint(
+    availability_zone_id: Option<String>,
+    ipv4_address: Option<String>,
+    ipv6_address: Option<String>,
+    port: Option<i32>,
+    mount_token: Option<String>,
+    issued_at: Option<DateTime>,
+) -> Result<Endpoint, CreateMountSessionError> {
+    let port = required(port, "endpoint port")?;
+    let port = u16::try_from(port)
+        .ok()
+        .filter(|port| *port != 0)
+        .ok_or_else(|| CreateMountSessionError::Parse(format!("invalid endpoint port {port}")))?;
+    Ok(Endpoint {
+        availability_zone_id: required(availability_zone_id, "endpoint availability zone id")?,
+        ipv4_address,
+        ipv6_address,
+        port,
+        mount_token: required(mount_token, "endpoint mount token")?,
+        issued_at: required(issued_at, "endpoint issued-at time")?.as_secs_f64(),
+    })
 }
 
 async fn call_with_retries(
-    url: &str,
-    body: &[u8],
-    region: &str,
-    credentials: &aws_credential_types::Credentials,
-    service_name: &str,
-    fs_id: &str,
+    client: &MountSessionClient,
+    request: &MountSessionRequest,
 ) -> Result<CreateMountSessionResponse, CreateMountSessionError> {
     let mut last_err = None;
 
@@ -371,7 +457,7 @@ async fn call_with_retries(
             sleep(backoff).await;
         }
 
-        match send_signed_request(url, body, region, credentials, service_name).await {
+        match client.send(request).await {
             Ok(response) => {
                 // The response carries mount tokens (credential material); log
                 // only the endpoint shape and the derived connection trace ids.
@@ -391,7 +477,7 @@ async fn call_with_retries(
                     .collect();
                 info!(
                     "CreateMountSession succeeded for {}: {} endpoint(s) [{}]",
-                    fs_id,
+                    request.file_system_id,
                     response.endpoints.len(),
                     endpoint_summary.join("; ")
                 );
@@ -414,118 +500,41 @@ async fn call_with_retries(
     }
 }
 
-async fn send_signed_request(
-    url: &str,
-    body: &[u8],
-    region: &str,
-    credentials: &aws_credential_types::Credentials,
-    service_name: &str,
-) -> Result<CreateMountSessionResponse, CreateMountSessionError> {
-    let mut request = Request::builder()
-        .method(Method::POST)
-        .uri(url)
-        .header("Content-Type", "application/json")
-        .body(Full::new(Bytes::from(body.to_vec())))
-        .map_err(|e| CreateMountSessionError::Http(e.to_string()))?;
-
-    // Sign with SigV4
-    let identity: Identity = credentials.clone().into();
-    let signing_settings = SigningSettings::default();
-    let signing_params = SigningParams::builder()
-        .identity(&identity)
-        .region(region)
-        .name(service_name)
-        .time(SystemTime::now())
-        .settings(signing_settings)
-        .build()
-        .map_err(|e| CreateMountSessionError::Credentials(e.to_string()))?
-        .into();
-
-    let signable_request = SignableRequest::new(
-        request.method().as_str(),
-        request.uri().to_string(),
-        request
-            .headers()
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.to_str().unwrap_or(""))),
-        SignableBody::Bytes(body),
-    )
-    .map_err(|e| CreateMountSessionError::Http(e.to_string()))?;
-
-    let (signing_instructions, _signature) = sign(signable_request, &signing_params)
-        .map_err(|e| CreateMountSessionError::Http(e.to_string()))?
-        .into_parts();
-
-    // Apply signing headers to the request
-    signing_instructions.apply_to_request_http1x(&mut request);
-
-    // Send HTTPS request
-    let https = HttpsConnectorBuilder::new()
-        .with_native_roots()
-        .map_err(|e| CreateMountSessionError::Http(e.to_string()))?
-        .https_only()
-        .enable_http1()
-        .build();
-    let client = Client::builder(TokioExecutor::new()).build(https);
-
-    let response = tokio::time::timeout(Duration::from_secs(5), client.request(request))
-        .await
-        .map_err(|e| CreateMountSessionError::Http(e.to_string()))?
-        .map_err(|e| CreateMountSessionError::Http(e.to_string()))?;
-
-    read_mount_session_response(response).await
-}
-
-/// Turns a CreateMountSession HTTP response into the parsed response or an error. The
-/// error type travels in a header and the body is needed by both branches, so both are
-/// taken before the status decides which branch runs. Generic over the body so it can be
-/// read without a connection.
-async fn read_mount_session_response<B>(
-    response: Response<B>,
-) -> Result<CreateMountSessionResponse, CreateMountSessionError>
+/// Service errors keep their status, error code and body (error bodies carry no
+/// mount token). An undecodable response is a parse error; anything else is a
+/// transport error.
+fn sdk_error<E>(error: SdkError<E>) -> CreateMountSessionError
 where
-    B: hyper::body::Body,
-    B::Error: fmt::Display,
+    E: ProvideErrorMetadata + std::error::Error + 'static,
 {
-    let status = response.status();
-    let error_type = response
-        .headers()
-        .get("x-amzn-errortype")
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
-    let response_bytes = response
-        .into_body()
-        .collect()
-        .await
-        .map_err(|e| CreateMountSessionError::Http(e.to_string()))?
-        .to_bytes();
-
-    // The success body carries mount tokens (credential material), so it is
-    // never logged; error bodies (non-200) are token-free and surface below.
-    debug!(
-        "CreateMountSession response status={} bytes={}",
-        status,
-        response_bytes.len()
-    );
-
-    if status != StatusCode::OK {
-        let body = String::from_utf8_lossy(&response_bytes).to_string();
-        return Err(api_error(status, error_type.as_deref(), body));
+    match &error {
+        // A 2xx whose body did not deserialize.
+        SdkError::ServiceError(context) if context.raw().status().is_success() => {
+            CreateMountSessionError::Parse(DisplayErrorContext(&error).to_string())
+        }
+        SdkError::ServiceError(context) => {
+            let raw = context.raw();
+            let body = raw
+                .body()
+                .bytes()
+                .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+                .unwrap_or_default();
+            api_error(StatusCode::from(raw.status()), context.err().code(), body)
+        }
+        SdkError::ResponseError(_) => {
+            CreateMountSessionError::Parse(DisplayErrorContext(&error).to_string())
+        }
+        _ => CreateMountSessionError::Http(DisplayErrorContext(&error).to_string()),
     }
-
-    serde_json::from_slice(&response_bytes)
-        .map_err(|e| CreateMountSessionError::Parse(e.to_string()))
 }
 
-/// Maps a non-200 CreateMountSession response to an error. `AccessDenied` fails the mount;
-/// `ApiError` is retried.
+/// `AccessDenied` fails the mount; `ApiError` is retried.
 fn api_error(
     status: StatusCode,
-    error_type: Option<&str>,
+    error_code: Option<&str>,
     body: String,
 ) -> CreateMountSessionError {
-    let name = error_name(error_type);
-    if is_access_denied(status, name) {
+    if is_access_denied(status, error_code) {
         CreateMountSessionError::AccessDenied(body)
     } else {
         CreateMountSessionError::ApiError {
@@ -535,12 +544,11 @@ fn api_error(
     }
 }
 
-/// 401 and 403 from CMS, except errors that new credentials, credential propagation or a
-/// correct clock can fix. A response without an error type did not come from CMS, e.g. from a
-/// load balancer or proxy in between, so it is retried.
-fn is_access_denied(status: StatusCode, name: Option<&str>) -> bool {
+/// A 401 or 403 with an error code, except errors that fresh credentials or a
+/// correct clock can fix. One without an error code came from a proxy and is retried.
+fn is_access_denied(status: StatusCode, error_code: Option<&str>) -> bool {
     let retryable = matches!(
-        name,
+        error_code,
         Some(
             "ExpiredToken"
                 | "ExpiredTokenException"
@@ -551,105 +559,15 @@ fn is_access_denied(status: StatusCode, name: Option<&str>) -> bool {
                 | "InvalidClientTokenId"
         )
     );
-    matches!(status.as_u16(), 401 | 403) && name.is_some() && !retryable
-}
-
-/// The error name from an `x-amzn-ErrorType` header, e.g. `AccessDeniedException` from
-/// `AccessDeniedException:http://example.com/doc/` or `example.namespace#AccessDeniedException`.
-fn error_name(error_type: Option<&str>) -> Option<&str> {
-    error_type
-        .and_then(|error_type| error_type.split(':').next())
-        .and_then(|error_type| error_type.rsplit('#').next())
-        .filter(|name| !name.is_empty())
+    (status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN)
+        && error_code.is_some_and(|code| !code.is_empty())
+        && !retryable
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::aws::sni::tests::token_with_id;
-
-    const SUCCESS_BODY: &str = r#"{
-        "FileSystemId": "fs-12341234",
-        "Endpoints": [
-            {
-                "AvailabilityZoneId": "use1-az1",
-                "Ipv4Address": "10.0.0.1",
-                "Port": 2049,
-                "MountToken": "mount-token",
-                "IssuedAt": 1700000000.0
-            }
-        ]
-    }"#;
-
-    fn response_with(status: u16, error_type: Option<&str>, body: &str) -> Response<Full<Bytes>> {
-        let mut builder = Response::builder().status(status);
-        if let Some(error_type) = error_type {
-            builder = builder.header("x-amzn-errortype", error_type);
-        }
-        builder
-            .body(Full::new(Bytes::from(body.to_owned())))
-            .unwrap()
-    }
-
-    /// A 200 body is collected and parsed; the mount token reaches the caller.
-    #[tokio::test]
-    async fn test_read_response_parses_success_body() {
-        let response = read_mount_session_response(response_with(200, None, SUCCESS_BODY))
-            .await
-            .expect("a 200 with a well-formed body should parse");
-
-        assert_eq!(response.file_system_id, "fs-12341234");
-        assert_eq!(response.endpoints.len(), 1);
-        assert_eq!(response.endpoints[0].mount_token, "mount-token");
-        assert_eq!(response.endpoints[0].port, 2049);
-    }
-
-    /// A 403 carrying a CMS error type fails the mount rather than being retried, and the
-    /// body is carried into the error so the operator sees what the service said.
-    #[tokio::test]
-    async fn test_read_response_maps_403_with_error_type_to_access_denied() {
-        let error = read_mount_session_response(response_with(
-            403,
-            Some("AccessDeniedException:http://example.com/doc/"),
-            "not authorized",
-        ))
-        .await
-        .expect_err("a 403 with an error type should not succeed");
-
-        match error {
-            CreateMountSessionError::AccessDenied(body) => assert_eq!(body, "not authorized"),
-            other => panic!("expected AccessDenied, got {other:?}"),
-        }
-    }
-
-    /// A 500 is retryable, so it maps to ApiError carrying the status and body.
-    #[tokio::test]
-    async fn test_read_response_maps_500_to_api_error() {
-        let error = read_mount_session_response(response_with(500, None, "internal error"))
-            .await
-            .expect_err("a 500 should not succeed");
-
-        match error {
-            CreateMountSessionError::ApiError { status, body } => {
-                assert_eq!(status, 500);
-                assert_eq!(body, "internal error");
-            }
-            other => panic!("expected ApiError, got {other:?}"),
-        }
-    }
-
-    /// A 200 whose body is not the expected shape is a parse failure, not a success.
-    #[tokio::test]
-    async fn test_read_response_maps_malformed_success_body_to_parse_error() {
-        let error = read_mount_session_response(response_with(200, None, "{\"Unexpected\": 1}"))
-            .await
-            .expect_err("a 200 with the wrong body shape should not succeed");
-
-        assert!(
-            matches!(error, CreateMountSessionError::Parse(_)),
-            "expected Parse, got {error:?}"
-        );
-    }
 
     /// `MountSessionRequest::from_proxy_config` maps efs-utils config onto the
     /// request, preferring the ARN so cross-account mounts carry the owner.
@@ -706,8 +624,10 @@ mod tests {
     #[tokio::test]
     async fn test_create_mount_session_is_sent_to_service_api_endpoint_url() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut proxy_config = ProxyConfig::default();
+        proxy_config.nested_config.fs_id = "fs-12341234".to_string();
         let mut request = MountSessionRequest::from_proxy_config(
-            &ProxyConfig::default(),
+            &proxy_config,
             "us-east-1",
             EndpointOptions::default(),
         );
@@ -816,111 +736,6 @@ mod tests {
         let response: CreateMountSessionResponse = serde_json::from_str(json).unwrap();
         assert_eq!(response.preferred_availability_zone_id, None);
         assert_eq!(response.endpoints[0].availability_zone_id, "caw1-az1");
-    }
-
-    #[test]
-    fn test_build_efs_request_with_fs_id() {
-        let (url, body, service) = build_efs_request(
-            "https://elasticfilesystem.us-east-1.amazonaws.com",
-            "fs-abc123",
-            None,
-            None,
-        )
-        .unwrap();
-        assert_eq!(service, "elasticfilesystem");
-        // Plain fs_id has no unsafe chars, encoding is a no-op
-        assert!(url.contains("/file-systems/fs-abc123/mount-sessions"));
-        let body_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body_json["FileSystemId"], "fs-abc123");
-        assert!(body_json.get("NetworkOrigin").is_none());
-    }
-
-    #[test]
-    fn test_build_efs_request_with_arn() {
-        let arn = "arn:aws:elasticfilesystem:us-east-1:123456789012:file-system/fs-abc123";
-        let (url, body, _) = build_efs_request(
-            "https://elasticfilesystem.us-east-1.amazonaws.com",
-            arn,
-            Some("use1-az1"),
-            None,
-        )
-        .unwrap();
-        // ARN colons and slashes are percent-encoded in URL path
-        assert!(url.contains("/file-systems/arn%3Aaws%3Aelasticfilesystem%3Aus-east-1%3A123456789012%3Afile-system%2Ffs-abc123/mount-sessions"));
-        let body_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body_json["FileSystemId"], arn);
-        assert_eq!(body_json["PreferredAvailabilityZoneId"], "use1-az1");
-    }
-
-    #[test]
-    fn test_build_efs_request_with_network_origin() {
-        let (_url, body, _) = build_efs_request(
-            "https://elasticfilesystem.us-east-1.amazonaws.com",
-            "fs-abc123",
-            Some("use1-az1"),
-            Some("AWS_NETWORK"),
-        )
-        .unwrap();
-        let body_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body_json["NetworkOrigin"], "AWS_NETWORK");
-        assert_eq!(body_json["PreferredAvailabilityZoneId"], "use1-az1");
-    }
-
-    #[test]
-    fn test_build_efs_request_external_network_without_az() {
-        let (_url, body, _) = build_efs_request(
-            "https://elasticfilesystem.us-east-1.amazonaws.com",
-            "fs-abc123",
-            None,
-            Some("EXTERNAL_NETWORK"),
-        )
-        .unwrap();
-        let body_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body_json["NetworkOrigin"], "EXTERNAL_NETWORK");
-        assert!(body_json.get("PreferredAvailabilityZoneId").is_none());
-    }
-
-    #[test]
-    fn test_build_s3files_request_with_fs_id() {
-        let (url, body, service) =
-            build_s3files_request("https://s3files.us-east-1.api.aws", "fs-abc123", None, None)
-                .unwrap();
-        assert_eq!(service, "s3files");
-        assert!(url.contains("/file-systems/fs-abc123/mount-sessions"));
-        let body_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body_json["fileSystemId"], "fs-abc123");
-        assert!(body_json.get("networkOrigin").is_none());
-    }
-
-    #[test]
-    fn test_build_s3files_request_with_arn() {
-        let arn = "arn:aws:s3files:us-west-2:123456789012:file-system/fs-abc123";
-        let (url, body, _) = build_s3files_request(
-            "https://s3files.us-west-2.api.aws",
-            arn,
-            Some("usw2-az1"),
-            None,
-        )
-        .unwrap();
-        // ARN colons and slashes are percent-encoded in URL path
-        assert!(url.contains("/file-systems/arn%3Aaws%3As3files%3Aus-west-2%3A123456789012%3Afile-system%2Ffs-abc123/mount-sessions"));
-        let body_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body_json["fileSystemId"], arn);
-        assert_eq!(body_json["preferredAvailabilityZoneId"], "usw2-az1");
-    }
-
-    #[test]
-    fn test_build_s3files_request_uses_camel_case_network_origin() {
-        let (_url, body, _) = build_s3files_request(
-            "https://s3files.us-east-1.api.aws",
-            "fs-abc123",
-            None,
-            Some("EXTERNAL_NETWORK"),
-        )
-        .unwrap();
-        let body_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body_json["networkOrigin"], "EXTERNAL_NETWORK");
-        assert!(body_json.get("NetworkOrigin").is_none());
     }
 
     #[test]
@@ -1105,13 +920,14 @@ mod tests {
             (StatusCode::FORBIDDEN, Some("AccessDeniedException")),
             (StatusCode::UNAUTHORIZED, Some("AccessDeniedException")),
         ];
-        for (status, name) in denied {
-            assert!(is_access_denied(status, name), "{status} {name:?}");
+        for (status, code) in denied {
+            assert!(is_access_denied(status, code), "{status} {code:?}");
         }
 
         let not_denied = [
             (StatusCode::FORBIDDEN, None),
             (StatusCode::UNAUTHORIZED, None),
+            (StatusCode::FORBIDDEN, Some("")),
             (StatusCode::FORBIDDEN, Some("ExpiredTokenException")),
             (StatusCode::FORBIDDEN, Some("ExpiredToken")),
             (StatusCode::FORBIDDEN, Some("RequestExpired")),
@@ -1123,32 +939,9 @@ mod tests {
             (StatusCode::TOO_MANY_REQUESTS, Some("AccessDeniedException")),
             (StatusCode::INTERNAL_SERVER_ERROR, None),
         ];
-        for (status, name) in not_denied {
-            assert!(!is_access_denied(status, name), "{status} {name:?}");
+        for (status, code) in not_denied {
+            assert!(!is_access_denied(status, code), "{status} {code:?}");
         }
-    }
-
-    #[test]
-    fn test_error_name() {
-        assert_eq!(
-            error_name(Some("AccessDeniedException:http://example.com/doc/")),
-            Some("AccessDeniedException")
-        );
-        assert_eq!(
-            error_name(Some("example.namespace#AccessDeniedException")),
-            Some("AccessDeniedException")
-        );
-        assert_eq!(
-            error_name(Some("FileSystemNotFound")),
-            Some("FileSystemNotFound")
-        );
-        assert_eq!(
-            error_name(Some("FileSystemNotFound:")),
-            Some("FileSystemNotFound")
-        );
-        assert_eq!(error_name(Some(":")), None);
-        assert_eq!(error_name(Some("")), None);
-        assert_eq!(error_name(None), None);
     }
 
     #[test]
@@ -1156,7 +949,7 @@ mod tests {
         assert!(matches!(
             api_error(
                 StatusCode::FORBIDDEN,
-                Some("AccessDeniedException:http://example.com/doc/"),
+                Some("AccessDeniedException"),
                 String::new()
             ),
             CreateMountSessionError::AccessDenied(_)
@@ -1185,5 +978,415 @@ mod tests {
             api_error(StatusCode::TOO_MANY_REQUESTS, None, String::new()),
             CreateMountSessionError::ApiError { status: 429, .. }
         ));
+    }
+
+    /// Both TLS providers build; FIPS mode selects AWS-LC FIPS.
+    #[test]
+    fn test_https_client_builds_in_both_crypto_modes() {
+        let _ = https_client(true);
+        let _ = https_client(false);
+    }
+
+    // --- Wire tests: the SDK client against a replayed HTTP exchange. ---
+
+    use aws_smithy_http_client::test_util::{ReplayEvent, StaticReplayClient};
+    use aws_smithy_runtime_api::client::orchestrator::{HttpRequest, HttpResponse};
+    use aws_smithy_types::body::SdkBody;
+
+    const TEST_ENDPOINT: &str = "https://api.example.test";
+    const EFS_ARN: &str = "arn:aws:elasticfilesystem:us-east-1:123456789012:file-system/fs-abc123";
+    const S3FILES_ARN: &str = "arn:aws:s3files:us-east-1:123456789012:file-system/fs-abc123";
+
+    const EFS_SUCCESS_BODY: &str = r#"{
+        "FileSystemId": "fs-abc123",
+        "PreferredAvailabilityZoneId": "use1-az1",
+        "Endpoints": [
+            {
+                "AvailabilityZoneId": "use1-az1",
+                "Ipv4Address": "54.1.2.3",
+                "Ipv6Address": "2600:1f18::1",
+                "Port": 443,
+                "MountToken": "dGVzdHRva2Vu",
+                "IssuedAt": 1780686009.655
+            },
+            {
+                "AvailabilityZoneId": "use1-az2",
+                "Ipv4Address": "54.1.2.4",
+                "Port": 443,
+                "MountToken": "dGVzdHRva2VuMg==",
+                "IssuedAt": 1780686009.655
+            }
+        ]
+    }"#;
+
+    const S3FILES_SUCCESS_BODY: &str = r#"{
+        "endpoints": [{
+            "availabilityZoneId": "use1-az2",
+            "ipv4Address": "192.0.2.1",
+            "ipv6Address": "2001:db8::1",
+            "port": 443,
+            "mountToken": "fake-mount-token-for-testing",
+            "issuedAt": 1780718163.622
+        }],
+        "fileSystemId": "fs-fakefilesystemid1",
+        "preferredAvailabilityZoneId": "use1-az2"
+    }"#;
+
+    fn wire_request(service_type: &str, file_system_id: &str) -> MountSessionRequest {
+        MountSessionRequest {
+            file_system_id: file_system_id.to_string(),
+            service_type: service_type.to_string(),
+            region: "us-east-1".to_string(),
+            client_az: None,
+            network_origin: None,
+            service_api_endpoint_url: Some(TEST_ENDPOINT.to_string()),
+            endpoint_options: EndpointOptions::default(),
+        }
+    }
+
+    fn credentials() -> aws_credential_types::Credentials {
+        aws_credential_types::Credentials::new("AKID", "SECRET", None, None, "test")
+    }
+
+    fn http_response(status: StatusCode, error_type: Option<&str>, body: &str) -> HttpResponse {
+        let mut response = HttpResponse::new(status.into(), SdkBody::from(body.to_owned()));
+        response
+            .headers_mut()
+            .insert("content-type", "application/json");
+        if let Some(error_type) = error_type {
+            response
+                .headers_mut()
+                .insert("x-amzn-errortype", error_type.to_owned());
+        }
+        response
+    }
+
+    /// A replay client answering each attempt with the given responses in order.
+    fn replay(responses: Vec<HttpResponse>) -> StaticReplayClient {
+        StaticReplayClient::new(
+            responses
+                .into_iter()
+                .map(|response| ReplayEvent::new(HttpRequest::new(SdkBody::empty()), response))
+                .collect(),
+        )
+    }
+
+    async fn call(
+        request: &MountSessionRequest,
+        http: &StaticReplayClient,
+    ) -> Result<CreateMountSessionResponse, CreateMountSessionError> {
+        create_mount_session_with_http_client(
+            request,
+            &credentials(),
+            SharedHttpClient::new(http.clone()),
+        )
+        .await
+    }
+
+    fn only_request(http: &StaticReplayClient) -> &HttpRequest {
+        let requests: Vec<_> = http.actual_requests().collect();
+        assert_eq!(requests.len(), 1, "expected one attempt");
+        requests[0]
+    }
+
+    fn body_json(request: &HttpRequest) -> serde_json::Value {
+        serde_json::from_slice(request.body().bytes().expect("in-memory body")).unwrap()
+    }
+
+    fn authorization(request: &HttpRequest) -> &str {
+        request
+            .headers()
+            .get("authorization")
+            .expect("request must be SigV4 signed")
+    }
+
+    /// EFS: encoded ARN path, PascalCase fields, `elasticfilesystem` signing.
+    #[tokio::test]
+    async fn test_efs_wire_request_and_response() {
+        let http = replay(vec![http_response(StatusCode::OK, None, EFS_SUCCESS_BODY)]);
+        let mut request = wire_request("", EFS_ARN);
+        request.client_az = Some("use1-az1".to_string());
+        request.network_origin = Some("AWS_NETWORK".to_string());
+
+        let response = call(&request, &http).await.expect("200 should succeed");
+
+        let sent = only_request(&http);
+        assert_eq!(sent.method(), "POST");
+        assert_eq!(
+            sent.uri(),
+            "https://api.example.test/2015-02-01/file-systems/arn%3Aaws%3Aelasticfilesystem%3Aus-east-1%3A123456789012%3Afile-system%2Ffs-abc123/mount-sessions"
+        );
+        assert_eq!(
+            body_json(sent),
+            serde_json::json!({
+                "PreferredAvailabilityZoneId": "use1-az1",
+                "NetworkOrigin": "AWS_NETWORK",
+            })
+        );
+        let auth = authorization(sent);
+        assert!(
+            auth.contains("/us-east-1/elasticfilesystem/aws4_request"),
+            "{auth}"
+        );
+
+        assert_eq!(response.file_system_id, "fs-abc123");
+        assert_eq!(
+            response.preferred_availability_zone_id.as_deref(),
+            Some("use1-az1")
+        );
+        assert_eq!(response.endpoints.len(), 2);
+        let first = &response.endpoints[0];
+        assert_eq!(first.availability_zone_id, "use1-az1");
+        assert_eq!(first.ipv4_address.as_deref(), Some("54.1.2.3"));
+        assert_eq!(first.ipv6_address.as_deref(), Some("2600:1f18::1"));
+        assert_eq!(first.port, 443);
+        assert_eq!(first.mount_token, "dGVzdHRva2Vu");
+        assert_eq!(first.issued_at, 1780686009.655);
+        assert_eq!(response.endpoints[1].ipv6_address, None);
+    }
+
+    /// S3 Files: unversioned path, camelCase fields, `s3files` signing.
+    #[tokio::test]
+    async fn test_s3files_wire_request_and_response() {
+        let http = replay(vec![http_response(
+            StatusCode::OK,
+            None,
+            S3FILES_SUCCESS_BODY,
+        )]);
+        let mut request = wire_request(S3FILES_SERVICE_TYPE, S3FILES_ARN);
+        request.client_az = Some("use1-az2".to_string());
+        request.network_origin = Some("EXTERNAL_NETWORK".to_string());
+
+        let response = call(&request, &http).await.expect("200 should succeed");
+
+        let sent = only_request(&http);
+        assert_eq!(
+            sent.uri(),
+            "https://api.example.test/file-systems/arn%3Aaws%3As3files%3Aus-east-1%3A123456789012%3Afile-system%2Ffs-abc123/mount-sessions"
+        );
+        assert_eq!(
+            body_json(sent),
+            serde_json::json!({
+                "preferredAvailabilityZoneId": "use1-az2",
+                "networkOrigin": "EXTERNAL_NETWORK",
+            })
+        );
+        let auth = authorization(sent);
+        assert!(auth.contains("/us-east-1/s3files/aws4_request"), "{auth}");
+
+        assert_eq!(response.file_system_id, "fs-fakefilesystemid1");
+        assert_eq!(response.endpoints.len(), 1);
+        let endpoint = &response.endpoints[0];
+        assert_eq!(endpoint.availability_zone_id, "use1-az2");
+        assert_eq!(endpoint.ipv4_address.as_deref(), Some("192.0.2.1"));
+        assert_eq!(endpoint.ipv6_address.as_deref(), Some("2001:db8::1"));
+        assert_eq!(endpoint.port, 443);
+        assert_eq!(endpoint.mount_token, "fake-mount-token-for-testing");
+        assert_eq!(endpoint.issued_at, 1780718163.622);
+    }
+
+    /// Unset optional fields are omitted from the body rather than sent empty.
+    #[tokio::test]
+    async fn test_unset_fields_are_omitted_from_the_body() {
+        for (service_type, body) in [
+            ("", EFS_SUCCESS_BODY),
+            (S3FILES_SERVICE_TYPE, S3FILES_SUCCESS_BODY),
+        ] {
+            let http = replay(vec![http_response(StatusCode::OK, None, body)]);
+            call(&wire_request(service_type, "fs-abc123"), &http)
+                .await
+                .expect("200 should succeed");
+            let sent = only_request(&http);
+            assert!(
+                sent.uri()
+                    .ends_with("/file-systems/fs-abc123/mount-sessions"),
+                "{}",
+                sent.uri()
+            );
+            assert_eq!(body_json(sent), serde_json::json!({}), "{service_type:?}");
+        }
+    }
+
+    /// A denial on every attempt fails the mount with the service's message, for
+    /// every error-type spelling.
+    #[tokio::test(start_paused = true)]
+    async fn test_denial_on_every_attempt_is_access_denied() {
+        for error_type in [
+            "AccessDeniedException",
+            "AccessDeniedException:http://example.com/doc/",
+            "example.namespace#AccessDeniedException",
+        ] {
+            let denied = || {
+                http_response(
+                    StatusCode::FORBIDDEN,
+                    Some(error_type),
+                    r#"{"message":"not authorized"}"#,
+                )
+            };
+            let http = replay(vec![denied(), denied(), denied()]);
+
+            let error = call(&wire_request("", "fs-abc123"), &http)
+                .await
+                .expect_err("a denial should not succeed");
+
+            assert_eq!(http.actual_requests().count(), MAX_RETRIES as usize);
+            match error {
+                CreateMountSessionError::AccessDenied(body) => {
+                    assert!(body.contains("not authorized"), "{body}")
+                }
+                other => panic!("{error_type}: expected AccessDenied, got {other:?}"),
+            }
+        }
+    }
+
+    /// A transient denial followed by success mounts.
+    #[tokio::test(start_paused = true)]
+    async fn test_transient_denial_then_success() {
+        let http = replay(vec![
+            http_response(StatusCode::FORBIDDEN, Some("AccessDeniedException"), "{}"),
+            http_response(StatusCode::OK, None, EFS_SUCCESS_BODY),
+        ]);
+
+        let response = call(&wire_request("", "fs-abc123"), &http)
+            .await
+            .expect("second attempt should succeed");
+
+        assert_eq!(response.file_system_id, "fs-abc123");
+        assert_eq!(http.actual_requests().count(), 2);
+    }
+
+    /// Credential, clock and proxy 403s, throttling and 5xx are retried and end
+    /// as RetriesExhausted, never AccessDenied.
+    #[tokio::test(start_paused = true)]
+    async fn test_retryable_errors_exhaust_retries() {
+        let cases: [(StatusCode, Option<&str>); 5] = [
+            (StatusCode::FORBIDDEN, Some("ExpiredTokenException")),
+            (StatusCode::FORBIDDEN, Some("InvalidSignatureException")),
+            (StatusCode::FORBIDDEN, None),
+            (StatusCode::TOO_MANY_REQUESTS, Some("ThrottlingException")),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Some("InternalServerError"),
+            ),
+        ];
+        for (status, error_type) in cases {
+            let response = || http_response(status, error_type, "{}");
+            let http = replay(vec![response(), response(), response()]);
+
+            let error = call(&wire_request("", "fs-abc123"), &http)
+                .await
+                .expect_err("should not succeed");
+
+            assert_eq!(http.actual_requests().count(), MAX_RETRIES as usize);
+            match error {
+                CreateMountSessionError::RetriesExhausted(last) => {
+                    assert!(
+                        last.contains(&status.as_u16().to_string()),
+                        "{status}: {last}"
+                    )
+                }
+                other => {
+                    panic!("{status} {error_type:?}: expected RetriesExhausted, got {other:?}")
+                }
+            }
+        }
+    }
+
+    async fn send_once(service_type: &str, body: &str) -> CreateMountSessionError {
+        let http = replay(vec![http_response(StatusCode::OK, None, body)]);
+        let request = wire_request(service_type, "fs-abc123");
+        let client = MountSessionClient::new(
+            &request,
+            &credentials(),
+            TEST_ENDPOINT.to_string(),
+            SharedHttpClient::new(http),
+        );
+        client
+            .send(&request)
+            .await
+            .expect_err("response should be rejected")
+    }
+
+    /// A 200 that is not the expected shape is a parse failure, not a success.
+    #[tokio::test]
+    async fn test_malformed_success_body_is_a_parse_error() {
+        for service_type in ["", S3FILES_SERVICE_TYPE] {
+            let error = send_once(service_type, "not json").await;
+            assert!(
+                matches!(error, CreateMountSessionError::Parse(_)),
+                "{service_type:?}: {error:?}"
+            );
+        }
+    }
+
+    /// Required response members that are missing or unusable are parse failures.
+    #[tokio::test]
+    async fn test_incomplete_success_body_is_a_parse_error() {
+        let cases = [
+            ("", r#"{"Endpoints": []}"#),
+            ("", r#"{"FileSystemId": "fs-1"}"#),
+            (
+                "",
+                r#"{"FileSystemId": "fs-1", "Endpoints": [{"AvailabilityZoneId": "use1-az1", "Port": 443, "IssuedAt": 1.0}]}"#,
+            ),
+            (
+                "",
+                r#"{"FileSystemId": "fs-1", "Endpoints": [{"AvailabilityZoneId": "use1-az1", "MountToken": "t", "IssuedAt": 1.0}]}"#,
+            ),
+            (
+                "",
+                r#"{"FileSystemId": "fs-1", "Endpoints": [{"AvailabilityZoneId": "use1-az1", "Port": 70000, "MountToken": "t", "IssuedAt": 1.0}]}"#,
+            ),
+            (
+                S3FILES_SERVICE_TYPE,
+                r#"{"fileSystemId": "fs-1", "endpoints": [{"availabilityZoneId": "use1-az1", "mountToken": "t", "issuedAt": 1.0}]}"#,
+            ),
+            (
+                S3FILES_SERVICE_TYPE,
+                r#"{"fileSystemId": "fs-1", "endpoints": [{"availabilityZoneId": "use1-az1", "port": 443, "mountToken": "t"}]}"#,
+            ),
+        ];
+        for (service_type, body) in cases {
+            let error = send_once(service_type, body).await;
+            assert!(
+                matches!(error, CreateMountSessionError::Parse(_)),
+                "{body}: {error:?}"
+            );
+        }
+    }
+
+    /// A plaintext endpoint override is refused before any request is sent.
+    #[tokio::test]
+    async fn test_http_endpoint_override_is_refused() {
+        let http = replay(vec![]);
+        let mut request = wire_request("", "fs-abc123");
+        request.service_api_endpoint_url = Some("http://api.example.test".to_string());
+
+        let error = call(&request, &http)
+            .await
+            .expect_err("http must be refused");
+
+        assert!(
+            matches!(error, CreateMountSessionError::Endpoint(_)),
+            "{error:?}"
+        );
+        assert_eq!(http.actual_requests().count(), 0);
+    }
+
+    /// An empty region fails before any request is sent.
+    #[tokio::test]
+    async fn test_empty_region_is_an_endpoint_error() {
+        let http = replay(vec![]);
+        let mut request = wire_request("", "fs-abc123");
+        request.region = String::new();
+        request.service_api_endpoint_url = None;
+
+        let error = call(&request, &http).await.expect_err("no region");
+
+        assert!(
+            matches!(error, CreateMountSessionError::Endpoint(_)),
+            "{error:?}"
+        );
+        assert_eq!(http.actual_requests().count(), 0);
     }
 }

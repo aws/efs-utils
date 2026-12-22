@@ -41,7 +41,7 @@
 %{?!include_vendor_tarball:%define include_vendor_tarball true}
 
 Name      : amazon-efs-utils
-Version   : 4.0.1
+Version   : 4.0.2
 Release   : 1%{platform}
 Summary   : This package provides utilities for simplifying the use of EFS file systems
 
@@ -226,6 +226,12 @@ fi
 %clean
 
 %changelog
+* Thu Dec 17 2026 Allan Vitangcol <alvitang@amazon.com> - 4.0.2
+- Fix efs-proxy reconnects when loopback traffic is NATed
+- Keep renewing the TLS certificate of IAM mounts after a failed efs-proxy config reload
+- Fix an efs-proxy stack overflow on large directories with S3 Files read bypass
+- Fix TLS mounts on mountpoints with spaces or a leading dash
+
 * Thu Dec 3 2026 Aliya Jordan <aliyamjo@amazon.com> - 4.0.1
 - Add Debian 12 and 13 to supported distributions
 - Keep a TLS mount's port reserved while efs-proxy restarts

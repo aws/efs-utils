@@ -22,6 +22,11 @@ try:
 except ImportError:
     from urllib import quote_plus
 
+try:
+    from configparser import NoOptionError
+except ImportError:
+    from ConfigParser import NoOptionError
+
 from efs_utils_common.constants import (
     ACCESS_KEY_ID_REGEX_PATTERN,
     ALGORITHM,
@@ -29,7 +34,10 @@ from efs_utils_common.constants import (
     CANONICAL_HEADERS,
     CANONICAL_URI,
     CERT_DATETIME_FORMAT,
+    CLIENT_KEY_GENPKEY_ARGS,
+    CONFIG_SECTION,
     DATE_ONLY_FORMAT,
+    DEFAULT_CLIENT_KEY_TYPE,
     DEFAULT_TIMEOUT,
     HTTP_REQUEST_METHOD,
     NOT_AFTER_HOURS,
@@ -62,6 +70,7 @@ def create_certificate(
     ap_id,
     client_info,
     base_path=STATE_FILE_DIR,
+    key_type=DEFAULT_CLIENT_KEY_TYPE,
 ):
     current_time = get_utc_now()
     tls_paths = tls_paths_dictionary(mount_name, base_path)
@@ -78,7 +87,7 @@ def create_certificate(
         tls_paths["rand"],
     )
 
-    private_key = check_and_create_private_key(base_path)
+    private_key = check_and_create_private_key(base_path, key_type)
 
     if security_credentials:
         public_key = os.path.join(tls_paths["mount_dir"], "publicKey.pem")
@@ -103,16 +112,23 @@ def create_certificate(
     not_before = get_certificate_timestamp(current_time, minutes=-NOT_BEFORE_MINS)
     not_after = get_certificate_timestamp(current_time, hours=NOT_AFTER_HOURS)
 
-    cmd = (
-        "openssl ca -startdate %s -enddate %s -selfsign -batch -notext -config %s -in %s -out %s"
-        % (
-            not_before,
-            not_after,
-            certificate_config,
-            certificate_signing_request,
-            certificate,
-        )
-    )
+    cmd = [
+        "openssl",
+        "ca",
+        "-startdate",
+        not_before,
+        "-enddate",
+        not_after,
+        "-selfsign",
+        "-batch",
+        "-notext",
+        "-config",
+        certificate_config,
+        "-in",
+        certificate_signing_request,
+        "-out",
+        certificate,
+    ]
     subprocess_call(cmd, "Failed to create self-signed client-side certificate")
     return current_time.strftime(CERT_DATETIME_FORMAT)
 
@@ -122,11 +138,39 @@ def get_private_key_path():
     return PRIVATE_KEY_FILE
 
 
-def check_and_create_private_key(base_path=STATE_FILE_DIR):
-    # Creating RSA private keys is slow, so we will create one private key and allow mounts to share it.
-    # This means, however, that we have to include a locking mechanism to ensure that the private key is
-    # atomically created, as mounts occurring in parallel may try to create the key simultaneously.
-    key = get_private_key_path()
+def get_private_key_path_for_type(key_type):
+    """The RSA key keeps the legacy path; other key types use privateKey-<type>.pem next to it."""
+    rsa_key = get_private_key_path()
+    if key_type == DEFAULT_CLIENT_KEY_TYPE:
+        return rsa_key
+    root, ext = os.path.splitext(rsa_key)
+    return "%s-%s%s" % (root, key_type, ext)
+
+
+def get_client_key_type(config):
+    """The key type for new mounts, from the client_key_type option. An unknown value uses the default."""
+    try:
+        key_type = config.get(CONFIG_SECTION, "client_key_type").strip().lower()
+    except NoOptionError:
+        return DEFAULT_CLIENT_KEY_TYPE
+    if key_type not in CLIENT_KEY_GENPKEY_ARGS:
+        logging.warning(
+            'Unknown client_key_type "%s", using %s. Supported values: %s',
+            key_type,
+            DEFAULT_CLIENT_KEY_TYPE,
+            ", ".join(sorted(CLIENT_KEY_GENPKEY_ARGS)),
+        )
+        return DEFAULT_CLIENT_KEY_TYPE
+    return key_type
+
+
+def check_and_create_private_key(
+    base_path=STATE_FILE_DIR, key_type=DEFAULT_CLIENT_KEY_TYPE
+):
+    # Creating RSA private keys is slow, so we will create one private key per key type and allow mounts to
+    # share it. This means, however, that we have to include a locking mechanism to ensure that the private
+    # key is atomically created, as mounts occurring in parallel may try to create the key simultaneously.
+    key = get_private_key_path_for_type(key_type)
 
     @contextmanager
     def open_lock_file():
@@ -172,10 +216,9 @@ def check_and_create_private_key(base_path=STATE_FILE_DIR):
             else:
                 return
 
-        cmd = (
-            "openssl genpkey -algorithm RSA -out %s -pkeyopt rsa_keygen_bits:3072" % key
-        )
+        cmd = ["openssl", "genpkey"] + CLIENT_KEY_GENPKEY_ARGS[key_type] + ["-out", key]
         subprocess_call(cmd, "Failed to create private key")
+        logging.info("Created %s client private key %s", key_type, key)
         read_only_mode = 0o400
         os.chmod(key, read_only_mode)
 
@@ -184,11 +227,17 @@ def check_and_create_private_key(base_path=STATE_FILE_DIR):
 
 
 def create_certificate_signing_request(config_path, private_key, csr_path):
-    cmd = "openssl req -new -config %s -key %s -out %s" % (
+    cmd = [
+        "openssl",
+        "req",
+        "-new",
+        "-config",
         config_path,
+        "-key",
         private_key,
+        "-out",
         csr_path,
-    )
+    ]
     subprocess_call(cmd, "Failed to create certificate signing request (csr)")
 
 
@@ -297,7 +346,17 @@ def efs_client_info_builder(client_info):
 
 
 def create_public_key(private_key, public_key):
-    cmd = "openssl rsa -in %s -outform PEM -pubout -out %s" % (private_key, public_key)
+    cmd = [
+        "openssl",
+        "pkey",
+        "-in",
+        private_key,
+        "-outform",
+        "PEM",
+        "-pubout",
+        "-out",
+        public_key,
+    ]
     subprocess_call(cmd, "Failed to create public key")
 
 
@@ -354,13 +413,19 @@ def get_public_key_sha1(public_key):
     key = bytearray(base64.b64decode(key))
 
     # Parse the public key to pull out the actual key material by looking for the key BIT STRING
-    # Example:
+    # Example (RSA 3072):
     #     0:d=0  hl=4 l= 418 cons: SEQUENCE
     #     4:d=1  hl=2 l=  13 cons: SEQUENCE
     #     6:d=2  hl=2 l=   9 prim: OBJECT            :rsaEncryption
     #    17:d=2  hl=2 l=   0 prim: NULL
     #    19:d=1  hl=4 l= 399 prim: BIT STRING
-    cmd = "openssl asn1parse -inform PEM -in %s" % public_key
+    # Example (P-384):
+    #     0:d=0  hl=2 l= 118 cons: SEQUENCE
+    #     2:d=1  hl=2 l=  16 cons: SEQUENCE
+    #     4:d=2  hl=2 l=   7 prim: OBJECT            :id-ecPublicKey
+    #    13:d=2  hl=2 l=   5 prim: OBJECT            :secp384r1
+    #    20:d=1  hl=2 l=  98 prim: BIT STRING
+    cmd = ["openssl", "asn1parse", "-inform", "PEM", "-in", public_key]
     output, err = subprocess_call(
         cmd, "Unable to ASN1 parse public key file, %s, correctly" % public_key
     )
@@ -379,9 +444,9 @@ def get_public_key_sha1(public_key):
     # DER encoding TLV (Tag, Length, Value)
     # - the first octet (byte) is the tag (type)
     # - the next octets are the length - "definite form"
-    #   - the first octet always has the high order bit (8) set to 1
-    #   - the remaining 127 bits are used to encode the number of octets that follow
-    #   - the following octets encode, as big-endian, the length (which may be 0) as a number of octets
+    #   - short form (length < 128): one octet, high order bit (8) set to 0, holding the length
+    #   - long form: the first octet has the high order bit (8) set to 1 and the remaining 7 bits encode the
+    #     number of octets that follow; those octets encode, as big-endian, the length
     # - the remaining octets are the "value" aka content
     #
     # For a BIT STRING, the first octet of the value is used to signify the number of unused bits that exist in the last
@@ -394,10 +459,17 @@ def get_public_key_sha1(public_key):
     #   - 82 - 2 length octets to follow (ignore high order bit)
     #   - 018f - length of 399
     #   - 00 - no unused bits in the last content byte
+    #   036200...<subjectPublicKey> (P-384)
+    #   - 03 - BIT STRING tag
+    #   - 62 - short form length of 98
+    #   - 00 - no unused bits in the last content byte
     offset = int(key_line.split(":")[0])
     key = key[offset:]
 
-    num_length_octets = key[1] & 0b01111111
+    if key[1] & 0b10000000:
+        num_length_octets = key[1] & 0b01111111
+    else:
+        num_length_octets = 0
 
     # Exclude the tag (1), length (1 + num_length_octets), and number of unused bits (1)
     offset = 1 + 1 + num_length_octets + 1
