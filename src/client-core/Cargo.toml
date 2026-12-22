@@ -33,13 +33,7 @@ endpoint = [
     "aws-sdk",
     "dep:aws-sdk-efs",
     "dep:aws-sdk-s3files",
-    "dep:aws-sigv4",
-    "dep:aws-smithy-runtime-api",
-    "dep:http-body-util",
-    "dep:hyper",
-    "dep:hyper-rustls",
-    "dep:hyper-util",
-    "dep:percent-encoding",
+    "dep:http",
     "dep:serde_json",
 ]
 # AWS SDK configuration, credentials and HTTP client used by the features above.
@@ -82,44 +76,23 @@ aws-credential-types = { version = "1.2.3", optional = true }
 aws-sdk-s3 = { version = "1.87.0", default-features = false, features = ["sigv4a", "http-1x", "default-https-client", "rt-tokio"], optional = true }
 aws-sdk-cloudwatch = { version = "1.64.0", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
 aws-sdk-cloudwatchlogs = { version = "1.64.0", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
-# aws-sdk-efs / aws-sdk-s3files are used only for their generated endpoint
-# resolvers (config::endpoint::DefaultResolver) in aws/create_mount_session, so no
-# client, transport or credential features are needed. default-features = false
-# also keeps the deprecated `rustls` alias out of the tree.
-aws-sdk-efs = { version = "1", default-features = false, optional = true }
-aws-sdk-s3files = { version = "1", default-features = false, optional = true }
-# SigV4 signing of the hand-rolled CreateMountSession request in aws/utils.
-# Default features cover `http1`, which carries apply_to_request_http1x for the
-# http 1 request that call builds.
-aws-sigv4 = { version = "1.4.3", optional = true }
+# CreateMountSession clients and endpoint resolvers. The HTTPS client is set in
+# aws/utils, so only `rt-tokio` is enabled.
+aws-sdk-efs = { version = "1.128.0", default-features = false, features = ["rt-tokio"], optional = true }
+aws-sdk-s3files = { version = "1.28.0", default-features = false, features = ["rt-tokio"], optional = true }
 aws-smithy-http-client = { version = "1.1.9", features = ["default-client", "rustls-aws-lc", "rustls-aws-lc-fips"], optional = true }
-aws-smithy-runtime-api = { version = "1.8.0", features = ["client"], optional = true }
 aws-smithy-types = { version = "1.3", optional = true }
 bytes = { version = "1.11.1", optional = true }
 data-encoding = "2.10.0"
 dyn-clone = { version = "1.0", optional = true }
 futures = { version = "0.3", optional = true }
-# hyper 1 + hyper-rustls back the signed CreateMountSession call in aws/utils.
-# hyper-rustls must be 0.27 or newer: 0.24 depends on rustls 0.21, which pins
-# rustls-webpki 0.101.7 and so bundles a second, vulnerable copy of that crate
-# into the shipped RPM alongside the 0.103.x the rest of the stack uses.
-# hyper-rustls is taken without default features: `native-tokio` supplies the
-# platform trust store that HttpsConnectorBuilder::with_native_roots() needs,
-# `aws-lc-rs` selects the same rustls crypto provider as the AWS SDK clients
-# below, and `http1`/`tls12` cover the wire protocols, while the server-side
-# `acceptor` feature is dropped.
-hyper = { version = "1", optional = true }
-hyper-rustls = { version = "0.27", default-features = false, features = ["native-tokio", "http1", "tls12", "logging", "aws-lc-rs"], optional = true }
-# hyper 1 moved the client out of hyper itself into hyper-util, and the body
-# helpers into http-body-util.
-hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "tokio"], optional = true }
-http-body-util = { version = "0.1", optional = true }
+# Named HTTP status codes.
+http = { version = "1", optional = true }
 log = "0.4"
 libc = "0.2"
 lru = { version = "0.18", optional = true }
 moka = { version = "0.12.10", features = ["sync"], optional = true }
 onc-rpc = "0.3.3"
-percent-encoding = { version = "2.3", optional = true }
 # regex-lite: same API and pattern syntax as `regex` for the bucket-name check,
 # built as a single backtracking engine. Keeps the DFA/SIMD engines and the
 # Unicode tables out of the client binary.
@@ -190,6 +163,8 @@ tempfile = "3.10.1"
 aws-smithy-mocks = "0.1.1"
 aws-sdk-s3 = { version = "1.87.0", default-features = false, features = ["sigv4a", "http-1x", "default-https-client", "rt-tokio", "test-util"] }
 aws-smithy-runtime-api = { version = "1.8.0", features = ["client"] }
+# StaticReplayClient for the CreateMountSession request/response tests.
+aws-smithy-http-client = { version = "1.1.9", features = ["test-util"] }
 # Test-only randomness, deliberately the real crate (not the shuttle-rand
 # wrapper): dev-dependencies cannot be feature-switched, so it stays
 # uninstrumented (shuttle tests should use shuttle::rand instead). If rand is

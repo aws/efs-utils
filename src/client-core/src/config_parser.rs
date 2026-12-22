@@ -1,6 +1,7 @@
 use log::LevelFilter;
 use serde::{Deserialize, Serialize};
 use std::error::Error;
+use std::net::IpAddr;
 use std::path::Path;
 use std::str::FromStr;
 
@@ -57,6 +58,22 @@ where
         "false" | "no" | "0" => Ok(false),
         _ => Err(serde::de::Error::custom(format!("Invalid value: {}", s))),
     }
+}
+
+/// A comma-separated list of IP addresses; empty or absent is no addresses.
+fn deserialize_ip_addrs<'de, D>(deserializer: D) -> Result<Vec<IpAddr>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let s = String::deserialize(deserializer)?;
+    s.split(',')
+        .map(str::trim)
+        .filter(|addr| !addr.is_empty())
+        .map(|addr| {
+            addr.parse::<IpAddr>()
+                .map_err(|_| serde::de::Error::custom(format!("Invalid IP address: {addr}")))
+        })
+        .collect()
 }
 
 fn deserialize_u64<'de, D>(deserializer: D) -> Result<u64, D::Error>
@@ -142,6 +159,14 @@ impl ProxyConfig {
             )
             .into());
         }
+        if self.nested_config.endpoint_mode != ENDPOINT_MODE
+            && self.nested_config.mount_target_addr.is_empty()
+        {
+            return Err(format!(
+                "connect (mount target address) is required unless endpoint_mode is {ENDPOINT_MODE}"
+            )
+            .into());
+        }
         if !self.nested_config.fs_arn.is_empty()
             && !self.nested_config.fs_id.is_empty()
             && !self
@@ -161,13 +186,36 @@ impl ProxyConfig {
 
 #[derive(Default, Debug, PartialEq, Eq, Clone, Serialize, Deserialize)]
 pub struct EfsConfig {
-    /// The mount target address - DNS name or IP address
-    #[serde(alias = "connect")]
+    /// The mount target address - DNS name or IP address. Required unless `endpoint_mode` is
+    /// `endpoint`, where CreateMountSession supplies the upstream address.
+    #[serde(alias = "connect", default)]
     pub mount_target_addr: String,
 
     /// Listen for and accept connections on the specified host:port
     #[serde(alias = "accept")]
     pub listen_addr: String,
+
+    /// Check that a peer on the listen port is the kernel NFS client (a socket owned by uid 0)
+    /// before forwarding its data. Off by default.
+    #[serde(
+        alias = "peer_owner_check",
+        deserialize_with = "deserialize_bool",
+        default
+    )]
+    pub peer_owner_check: bool,
+
+    /// Used only when `peer_owner_check` is on. Peer addresses admitted on the listen port
+    /// without the loopback peer check (`peer_owner`): a loopback peer whose socket is owned by
+    /// uid 0. For a kernel NFS client that connects from another network namespace, where that socket's owner cannot be read:
+    /// Lambda's PEX listens on the operator domain's veth (169.254.100.2) and mounts from the
+    /// microVM's root namespace, the other end of that veth (169.254.100.1). When
+    /// `peer_owner_check` is on, every other peer gets the check.
+    #[serde(
+        alias = "trusted_peer_addrs",
+        deserialize_with = "deserialize_ip_addrs",
+        default
+    )]
+    pub trusted_peer_addrs: Vec<IpAddr>,
 
     /// File path of the file that contains the client-side certificate and public key
     #[serde(alias = "cert", default)]
@@ -248,6 +296,13 @@ pub struct EfsConfig {
     )]
     pub proxy_init_timeout_sec: u64,
 
+    /// Once the proxy has connected to the server, exit with code 75 after this many consecutive
+    /// failed attempts to reconnect. An incarnation that ends within 10 s of connecting counts as
+    /// a failed attempt. Absent or 0 retries forever. For deployments where nothing restarts
+    /// efs-proxy; efs-utils does not set it.
+    #[serde(deserialize_with = "deserialize_u64", default)]
+    pub max_reconnect_attempts: u64,
+
     /// Configuration for EFS-Proxy telemetry
     #[serde(flatten, default)]
     pub telemetry_config: TelemetryConfig,
@@ -255,6 +310,15 @@ pub struct EfsConfig {
     /// Configuration for ReadBypass feature
     #[serde(flatten, default)]
     pub read_bypass_config: ReadBypassConfig,
+
+    /// Accept a server's notice to move this mount's NFS state to another server without
+    /// closing the NFS client's connection (see efs-proxy `live_handoff`).
+    #[serde(
+        alias = "live_handoff_enabled",
+        deserialize_with = "deserialize_bool",
+        default
+    )]
+    pub live_handoff_enabled: bool,
 
     /// Proxy logging level
     #[serde(alias = "proxy_logging_level", default)]
@@ -634,6 +698,8 @@ checkHost = fs-12341234.efs.us-east-1.amazonaws.com
             log_format: Some(String::from("file")),
             nested_config: EfsConfig {
                 listen_addr: String::from("127.0.0.1:21036"),
+                peer_owner_check: false,
+                trusted_peer_addrs: vec![],
                 mount_target_addr: String::from("fs-12341234.efs.us-east-1.amazonaws.com:2049"),
                 ca_file: String::from("/etc/amazon/efs/efs-utils.crt"),
                 client_cert_pem_file: String::from(
@@ -644,6 +710,7 @@ checkHost = fs-12341234.efs.us-east-1.amazonaws.com
                     "fs-12341234.efs.us-east-1.amazonaws.com",
                 ),
                 proxy_init_timeout_sec: DEFAULT_PROXY_INIT_TIMEOUT_SEC(),
+                max_reconnect_attempts: 0,
                 fs_id: "fs-12341234".to_string(),
                 fs_arn: "arn:aws:elasticfilesystem:us-east-1:123456789012:file-system/fs-12341234"
                     .to_string(),
@@ -660,10 +727,35 @@ checkHost = fs-12341234.efs.us-east-1.amazonaws.com
                 proxy_logging_max_bytes: DEFAULT_PROXY_LOGGING_MAX_BYTES(),
                 proxy_logging_file_count: DEFAULT_PROXY_LOGGING_FILE_COUNT(),
                 efs_utils_version: String::new(),
+                live_handoff_enabled: false,
             },
         };
 
         assert_eq!(result_config, expected_proxy_config);
+    }
+
+    #[test]
+    fn test_parse_config_live_handoff() {
+        let config_string = r#"fips = no
+pid = /var/run/efs/fs-12341234.home.ec2-user.efs.21036+/stunnel.pid
+
+[efs]
+accept = 127.0.0.1:21036
+connect = fs-12341234.efs.us-east-1.amazonaws.com:2049
+"#;
+        let disabled = ProxyConfig::from_str(config_string).unwrap();
+        assert!(!disabled.nested_config.live_handoff_enabled);
+
+        for value in ["true", "yes", "1"] {
+            let enabled =
+                ProxyConfig::from_str(&format!("{config_string}live_handoff_enabled = {value}\n"))
+                    .unwrap();
+            assert!(enabled.nested_config.live_handoff_enabled, "{value}");
+        }
+        assert!(
+            ProxyConfig::from_str(&format!("{config_string}live_handoff_enabled = maybe\n"))
+                .is_err()
+        );
     }
 
     // Test that features are properly disabled (fips, efsasync, etc)
@@ -712,6 +804,8 @@ jwt_path = baz
             log_format: Some(String::from("stdout")),
             nested_config: EfsConfig {
                 listen_addr: String::from("127.0.0.1:21036"),
+                peer_owner_check: false,
+                trusted_peer_addrs: vec![],
                 mount_target_addr: String::from("fs-12341234.efs.us-east-1.amazonaws.com:2049"),
                 ca_file: String::from("/etc/amazon/efs/efs-utils.crt"),
                 client_cert_pem_file: String::from(
@@ -722,6 +816,7 @@ jwt_path = baz
                     "fs-12341234.efs.us-east-1.amazonaws.com",
                 ),
                 proxy_init_timeout_sec: DEFAULT_PROXY_INIT_TIMEOUT_SEC(),
+                max_reconnect_attempts: 0,
                 fs_id: "fs-12341234".to_string(),
                 fs_arn: String::new(),
                 endpoint_mode: String::new(),
@@ -765,6 +860,7 @@ jwt_path = baz
                 proxy_logging_max_bytes: DEFAULT_PROXY_LOGGING_MAX_BYTES(),
                 proxy_logging_file_count: DEFAULT_PROXY_LOGGING_FILE_COUNT(),
                 efs_utils_version: String::new(),
+                live_handoff_enabled: false,
             },
         };
 
@@ -827,6 +923,8 @@ readahead_max_window_size_bytes = {test_value}
             log_format: Some(String::from("stdout")),
             nested_config: EfsConfig {
                 listen_addr: String::from("127.0.0.1:21036"),
+                peer_owner_check: false,
+                trusted_peer_addrs: vec![],
                 mount_target_addr: String::from("fs-12341234.efs.us-east-1.amazonaws.com:2049"),
                 ca_file: String::from("/etc/amazon/efs/efs-utils.crt"),
                 client_cert_pem_file: String::from(
@@ -837,6 +935,7 @@ readahead_max_window_size_bytes = {test_value}
                     "fs-12341234.efs.us-east-1.amazonaws.com",
                 ),
                 proxy_init_timeout_sec: test_value as u64,
+                max_reconnect_attempts: 0,
                 fs_id: "fs-12341234".to_string(),
                 fs_arn: String::new(),
                 endpoint_mode: String::new(),
@@ -878,10 +977,92 @@ readahead_max_window_size_bytes = {test_value}
                 proxy_logging_max_bytes: DEFAULT_PROXY_LOGGING_MAX_BYTES(),
                 proxy_logging_file_count: DEFAULT_PROXY_LOGGING_FILE_COUNT(),
                 efs_utils_version: String::new(),
+                live_handoff_enabled: false,
             },
         };
 
         assert_eq!(result_config, expected_proxy_config);
+    }
+
+    #[test]
+    fn test_parse_config_peer_owner_check() {
+        let base = r#"
+fips = no
+pid = /var/run/efs/fs-12341234.home.ec2-user.efs.21036+/stunnel.pid
+
+[efs]
+accept = 127.0.0.1:21036
+connect = 10.0.0.5:2049
+"#;
+        let parse = |line: &str| ProxyConfig::from_str(&format!("{base}{line}\n")).unwrap();
+
+        assert!(!parse("").nested_config.peer_owner_check);
+        assert!(!EfsConfig::default().peer_owner_check);
+        assert!(
+            parse("peer_owner_check = yes")
+                .nested_config
+                .peer_owner_check
+        );
+        assert!(
+            !parse("peer_owner_check = no")
+                .nested_config
+                .peer_owner_check
+        );
+        assert!(ProxyConfig::from_str(&format!("{base}peer_owner_check = maybe\n")).is_err());
+    }
+
+    #[test]
+    fn test_parse_config_trusted_peer_addrs() {
+        let base = r#"
+fips = no
+pid = /var/run/efs/fs-12341234.home.ec2-user.efs.21036+/stunnel.pid
+
+[efs]
+accept = 169.254.100.2:20049
+connect = 10.0.0.5:2049
+"#;
+        let parse = |line: &str| ProxyConfig::from_str(&format!("{base}{line}\n"));
+
+        assert!(ProxyConfig::from_str(base)
+            .unwrap()
+            .nested_config
+            .trusted_peer_addrs
+            .is_empty());
+        assert!(EfsConfig::default().trusted_peer_addrs.is_empty());
+        assert!(parse("trusted_peer_addrs =")
+            .unwrap()
+            .nested_config
+            .trusted_peer_addrs
+            .is_empty());
+
+        let one: IpAddr = "169.254.100.1".parse().unwrap();
+        assert_eq!(
+            parse("trusted_peer_addrs = 169.254.100.1")
+                .unwrap()
+                .nested_config
+                .trusted_peer_addrs,
+            vec![one]
+        );
+        let v6: IpAddr = "fd00::bb01".parse().unwrap();
+        assert_eq!(
+            parse("trusted_peer_addrs = 169.254.100.1, fd00::bb01")
+                .unwrap()
+                .nested_config
+                .trusted_peer_addrs,
+            vec![one, v6]
+        );
+
+        for invalid in [
+            "169.254.100.0/30",
+            "localhost",
+            "169.254.100.1;10.0.0.1",
+            "169.254.100.1:2049",
+        ] {
+            assert!(
+                parse(&format!("trusted_peer_addrs = {invalid}")).is_err(),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]
@@ -1118,5 +1299,73 @@ mount_session_cache_path = /var/run/efs/mount_session_cache.json
             result_config.nested_config.mount_session_cache_path,
             "/var/run/efs/mount_session_cache.json"
         );
+    }
+
+    // Without the endpoint feature, validate rejects endpoint_mode = endpoint.
+    #[cfg(feature = "endpoint")]
+    #[test]
+    fn endpoint_config_without_connect_is_valid() {
+        let config = ProxyConfig::from_str(
+            "fips = no\npid = /tmp/stunnel.pid\n\n[efs]\naccept = 127.0.0.1:21036\n\
+             endpoint_mode = endpoint\n",
+        )
+        .unwrap();
+
+        assert!(config.validate().is_ok());
+        assert!(config.nested_config.mount_target_addr.is_empty());
+    }
+
+    #[test]
+    fn mount_target_config_without_connect_is_invalid() {
+        let config = ProxyConfig::from_str(
+            "fips = no\npid = /tmp/stunnel.pid\n\n[efs]\naccept = 127.0.0.1:21036\n",
+        )
+        .unwrap();
+
+        let error = config.validate().unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "connect (mount target address) is required unless endpoint_mode is endpoint"
+        );
+    }
+
+    #[test]
+    fn from_path_rejects_a_mount_target_config_without_connect() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stunnel-config");
+        std::fs::write(
+            &path,
+            "fips = no\npid = /tmp/stunnel.pid\n\n[efs]\naccept = 127.0.0.1:21036\n",
+        )
+        .unwrap();
+
+        let error = ProxyConfig::from_path(&path).unwrap_err().to_string();
+        assert!(error.contains("connect (mount target address) is required"));
+    }
+
+    #[test]
+    fn max_reconnect_attempts_defaults_to_zero() {
+        let config = ProxyConfig::from_str(
+            "fips = no\npid = /tmp/stunnel.pid\n\n[efs]\nconnect = 127.0.0.1:2049\n\
+             accept = 127.0.0.1:21036\n",
+        )
+        .unwrap();
+        assert_eq!(config.nested_config.max_reconnect_attempts, 0);
+    }
+
+    #[test]
+    fn max_reconnect_attempts_is_parsed() {
+        let config = ProxyConfig::from_str(
+            "fips = no\npid = /tmp/stunnel.pid\n\n[efs]\nconnect = 127.0.0.1:2049\n\
+             accept = 127.0.0.1:21036\nmax_reconnect_attempts = 7\n",
+        )
+        .unwrap();
+        assert_eq!(config.nested_config.max_reconnect_attempts, 7);
+
+        assert!(ProxyConfig::from_str(
+            "fips = no\npid = /tmp/stunnel.pid\n\n[efs]\nconnect = 127.0.0.1:2049\n\
+             accept = 127.0.0.1:21036\nmax_reconnect_attempts = -1\n",
+        )
+        .is_err());
     }
 }

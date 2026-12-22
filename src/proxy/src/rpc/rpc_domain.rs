@@ -223,6 +223,14 @@ impl<S: ProxyStream> ServerSocketReader<S> for RpcServerReader {
         shutdown.exit(shutdown_reason).await;
     }
 
+    async fn process_batch(&mut self, batch: RpcBatch) -> Result<(), ShutdownReason> {
+        // SendError means the receiving connection task has exited (teardown), so restart.
+        self.dispatcher.dispatch(batch).await.map_err(|e| {
+            error!("Error sending message batch to dispatcher {:?}", e);
+            ShutdownReason::NeedsRestart
+        })
+    }
+
     #[cfg(test)]
     fn get_domain(&self) -> &'static str {
         RPC_DOMAIN_NAME
@@ -464,6 +472,25 @@ mod tests {
         ServerSocketReader::run(&mut socket_reader, read_half, shutdown).await;
 
         assert_eq!(waiter.recv().await, Some(ShutdownReason::NeedsRestart));
+    }
+
+    #[tokio::test]
+    async fn test_rpc_server_reader_process_batch_send_error_is_needs_restart() {
+        let (tx, rx) = mpsc::channel(32);
+        drop(rx);
+        let mut socket_reader = RpcServerReader {
+            dispatcher: RpcServerDispatcher { sender: tx },
+        };
+
+        let (buffer, _) = generate_rpc_msg_fragments(RPC_MIN_SIZE, 1);
+        let batch = RpcBatch { rpcs: vec![buffer] };
+        let result = <RpcServerReader as ServerSocketReader<TcpStream>>::process_batch(
+            &mut socket_reader,
+            batch,
+        )
+        .await;
+
+        assert_eq!(result, Err(ShutdownReason::NeedsRestart));
     }
 
     #[test]

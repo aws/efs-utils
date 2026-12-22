@@ -8,9 +8,18 @@ use tokio::sync::Mutex;
 use tokio::{net::TcpStream, sync::mpsc};
 
 use crate::{
-    aws::s3_client::S3Client, config::channel_init_config::ChannelInitConfig,
-    config_parser::ProxyConfig, connections::ProxyStream, controller::Event, domain::*,
-    proxy::Proxy, read_bypass, rpc::rpc::RpcBatch, rpc::rpc_domain::*, shutdown::ShutdownHandle,
+    aws::s3_client::S3Client,
+    config::channel_init_config::ChannelInitConfig,
+    config_parser::ProxyConfig,
+    connections::ProxyStream,
+    controller::Event,
+    domain::*,
+    live_handoff::{BundleInfo, HandoffRuntime},
+    proxy::Proxy,
+    read_bypass,
+    rpc::rpc::RpcBatch,
+    rpc::rpc_domain::*,
+    shutdown::ShutdownHandle,
 };
 
 pub struct ProxyBuilder<S: ProxyStream> {
@@ -25,17 +34,25 @@ impl<S: ProxyStream> ProxyBuilder<S> {
         proxy.add_connection(stream, conn_reader).await;
     }
 
+    /// Whether an incarnation with these settings runs the read bypass domain.
+    pub fn read_bypass_active(
+        proxy_config: &ProxyConfig,
+        channel_init_config: &ChannelInitConfig,
+        has_s3_client: bool,
+    ) -> bool {
+        proxy_config.nested_config.read_bypass_config.requested
+            && proxy_config.nested_config.read_bypass_config.enabled
+            && channel_init_config.read_bypass_config.enabled
+            && has_s3_client
+    }
+
     async fn create_builder(
         proxy_config: ProxyConfig,
         shutdown: ShutdownHandle,
         channel_init_config: ChannelInitConfig,
         s3client: Option<S3Client>,
     ) -> Box<dyn DomainBuilder<S>> {
-        if proxy_config.nested_config.read_bypass_config.requested
-            && proxy_config.nested_config.read_bypass_config.enabled
-            && channel_init_config.read_bypass_config.enabled
-            && s3client.is_some()
-        {
+        if Self::read_bypass_active(&proxy_config, &channel_init_config, s3client.is_some()) {
             // If ReadBypass is requested by user (not opted-out) and we've got confirmation from server
             // that feature is enabled, we can construct the Proxy with ReadBypass support
             if let Some(client) = s3client {
@@ -96,6 +113,52 @@ impl<S: ProxyStream> ProxyBuilder<S> {
             proxy_config,
             server_reader,
         )
+    }
+
+    /// Builds an incarnation on the live handoff data path: the server connections are legs of
+    /// the source bundle, and the NFS client's dispatcher sends to the handoff router.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn build_handoff_proxy(
+        nfs_client_stream: TcpStream,
+        partition_servers: Vec<S>,
+        notification_queue: mpsc::Sender<Event<S>>,
+        shutdown: ShutdownHandle,
+        proxy_config: ProxyConfig,
+        channel_init_config: ChannelInitConfig,
+        s3_client: Option<S3Client>,
+        source: BundleInfo,
+    ) -> Proxy<S> {
+        let (tx, rx) = mpsc::channel(64);
+        let builder = ProxyBuilder::<S>::create_builder(
+            proxy_config.clone(),
+            shutdown.clone(),
+            channel_init_config,
+            s3_client,
+        )
+        .await;
+        let server_reader = builder.build_server_reader(tx.clone());
+
+        let (runtime, source_bundle, router) =
+            HandoffRuntime::start(shutdown.clone(), server_reader.clone(), source, true);
+        for stream in partition_servers {
+            runtime.add_leg(source_bundle, stream);
+        }
+
+        let partition_senders = Arc::new(Mutex::new(vec![router]));
+        let client_socket_reader = builder.build_client_reader(partition_senders.clone());
+
+        let mut proxy = Proxy::new(
+            nfs_client_stream,
+            client_socket_reader,
+            partition_senders,
+            notification_queue,
+            shutdown,
+            rx,
+            proxy_config,
+            server_reader,
+        );
+        proxy.set_handoff(runtime);
+        proxy
     }
 }
 

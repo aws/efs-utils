@@ -20,6 +20,7 @@ import os
 import platform
 import pwd
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -63,7 +64,7 @@ AMAZON_LINUX_2_RELEASE_VERSIONS = [
     AMAZON_LINUX_2_RELEASE_ID,
     AMAZON_LINUX_2_PRETTY_NAME,
 ]
-VERSION = "4.0.1"
+VERSION = "4.0.2"
 SERVICE = "elasticfilesystem"
 FS_PREFIX = "fs-"
 
@@ -90,6 +91,21 @@ STUNNEL_PID_FILE = "stunnel.pid"
 DEFAULT_NFS_PORT = "2049"
 EFS_SERVICE_NAME = "elasticfilesystem"
 PRIVATE_KEY_FILE = "/etc/amazon/efs/privateKey.pem"
+# Keep in sync with efs_utils_common.constants: the RSA key uses PRIVATE_KEY_FILE, each other type its own file.
+CLIENT_KEY_TYPE_RSA3072 = "rsa3072"
+CLIENT_KEY_TYPE_P384 = "p384"
+DEFAULT_CLIENT_KEY_TYPE = CLIENT_KEY_TYPE_RSA3072
+CLIENT_KEY_GENPKEY_ARGS = {
+    CLIENT_KEY_TYPE_RSA3072: ["-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:3072"],
+    CLIENT_KEY_TYPE_P384: [
+        "-algorithm",
+        "EC",
+        "-pkeyopt",
+        "ec_paramgen_curve:P-384",
+        "-pkeyopt",
+        "ec_param_enc:named_curve",
+    ],
+}
 DEFAULT_REFRESH_SELF_SIGNED_CERT_INTERVAL_MIN = 60
 # Refresh the certificate this many minutes before the credential (or the cert's own NOT_AFTER) expires.
 CERT_EXPIRATION_SAFETY_MARGIN_MIN = 5
@@ -989,6 +1005,26 @@ def get_file_safe_mountpoint(mount):
     return mountpoint + "." + opts["port"]
 
 
+# The kernel writes a space, tab, newline or backslash in a /proc/mounts field as a 3-digit octal
+# escape, so a field never contains whitespace.
+PROC_MOUNTS_ESCAPE_PATTERN = re.compile(r"\\([0-7]{3})")
+
+
+def unescape_proc_mounts_field(field):
+    """Decode the octal escapes in a /proc/mounts field, e.g. /mnt/my\\040data -> /mnt/my data."""
+    return PROC_MOUNTS_ESCAPE_PATTERN.sub(lambda m: chr(int(m.group(1), 8)), field)
+
+
+def _parse_proc_mounts_line(line):
+    """Parse one /proc/mounts line into a Mount, with the mountpoint decoded.
+
+    The mount helper names state files after the mountpoint as the caller passed it, so the
+    watchdog must decode the mountpoint the same way to match a mount with its state file.
+    """
+    mount = Mount._make(line.strip().split())
+    return mount._replace(mountpoint=unescape_proc_mounts_field(mount.mountpoint))
+
+
 def get_current_local_nfs_mounts(mount_file="/proc/mounts"):
     """
     Return a dict of the current NFS mounts for servers running on localhost, keyed by the mountpoint and port as it
@@ -1000,7 +1036,7 @@ def get_current_local_nfs_mounts(mount_file="/proc/mounts"):
         with open(mount_file) as f:
             for mount in f:
                 try:
-                    mounts.append(Mount._make(mount.strip().split()))
+                    mounts.append(_parse_proc_mounts_line(mount))
                 except Exception as e:
                     # Make sure nfs mounts being skipped are made apparent
                     if " nfs4 " in mount:
@@ -2947,6 +2983,7 @@ def check_certificate(
             service=service,
             base_path=base_path,
             use_fips_endpoint=state.get(USE_FIPS_ENDPOINT_STATE_KEY),
+            private_key_path=state.get("privateKey"),
         )
     )
     if updated_certificate_creation_time:
@@ -3053,10 +3090,13 @@ def recreate_certificate(
     service,
     base_path=STATE_FILE_DIR,
     use_fips_endpoint: Optional[bool] = None,
+    private_key_path: Optional[str] = None,
 ):
     """Recreate the mount's self-signed certificate.
 
     use_fips_endpoint is the mount's recorded FIPS choice; see get_sts_endpoint_url.
+    private_key_path is the key the mount's TLS tunnel loads (the state file's privateKey). The certificate must
+    be signed with that key, so the mount keeps its key type even if client_key_type changes later.
     """
     current_time = get_utc_now()
     tls_paths = tls_paths_dictionary(mount_name, base_path)
@@ -3074,7 +3114,9 @@ def recreate_certificate(
         tls_paths["rand"],
     )
 
-    private_key = check_and_create_private_key(base_path)
+    private_key = check_and_create_private_key(
+        base_path, get_key_type_for_path(private_key_path)
+    )
 
     if credentials_source:
         public_key = os.path.join(tls_paths["mount_dir"], "publicKey.pem")
@@ -3110,16 +3152,23 @@ def recreate_certificate(
 
     # Sign into a temporary file so a failed run leaves certificate.pem untouched.
     new_certificate = certificate + ".new"
-    cmd = (
-        "openssl ca -startdate %s -enddate %s -selfsign -batch -notext -config %s -in %s -out %s"
-        % (
-            not_before,
-            not_after,
-            certificate_config,
-            certificate_signing_request,
-            new_certificate,
-        )
-    )
+    cmd = [
+        "openssl",
+        "ca",
+        "-startdate",
+        not_before,
+        "-enddate",
+        not_after,
+        "-selfsign",
+        "-batch",
+        "-notext",
+        "-config",
+        certificate_config,
+        "-in",
+        certificate_signing_request,
+        "-out",
+        new_certificate,
+    ]
     result = subprocess_call(
         cmd, "Failed to create self-signed client-side certificate"
     )
@@ -3178,13 +3227,40 @@ def get_private_key_path():
     return PRIVATE_KEY_FILE
 
 
-def check_and_create_private_key(base_path=STATE_FILE_DIR):
-    # Creating RSA private keys is slow, so we will create one private key and allow mounts to share it.
-    # This means, however, that we have to include a locking mechanism to ensure that the private key is
-    # atomically created, as mounts occurring in parallel may try to create the key simultaneously.
+def get_private_key_path_for_type(key_type):
+    """The RSA key keeps the legacy path; other key types use privateKey-<type>.pem next to it."""
+    rsa_key = get_private_key_path()
+    if key_type == DEFAULT_CLIENT_KEY_TYPE:
+        return rsa_key
+    root, ext = os.path.splitext(rsa_key)
+    return "%s-%s%s" % (root, key_type, ext)
+
+
+def get_key_type_for_path(private_key_path):
+    """The key type of a mount's private key path. Only the known key paths are accepted; a state file without
+    a path (or with an unknown one) uses the RSA key, as earlier releases did."""
+    if not private_key_path:
+        return DEFAULT_CLIENT_KEY_TYPE
+    for key_type in CLIENT_KEY_GENPKEY_ARGS:
+        if get_private_key_path_for_type(key_type) == private_key_path:
+            return key_type
+    logging.warning(
+        "Unknown private key %s in the mount state, renewing the certificate with %s",
+        private_key_path,
+        get_private_key_path_for_type(DEFAULT_CLIENT_KEY_TYPE),
+    )
+    return DEFAULT_CLIENT_KEY_TYPE
+
+
+def check_and_create_private_key(
+    base_path=STATE_FILE_DIR, key_type=DEFAULT_CLIENT_KEY_TYPE
+):
+    # Creating RSA private keys is slow, so we will create one private key per key type and allow mounts to
+    # share it. This means, however, that we have to include a locking mechanism to ensure that the private
+    # key is atomically created, as mounts occurring in parallel may try to create the key simultaneously.
     # The key should have been created during mounting, but the watchdog will recreate the private key if
     # it is missing.
-    key = get_private_key_path()
+    key = get_private_key_path_for_type(key_type)
 
     @contextmanager
     def open_lock_file():
@@ -3230,10 +3306,9 @@ def check_and_create_private_key(base_path=STATE_FILE_DIR):
             else:
                 return
 
-        cmd = (
-            "openssl genpkey -algorithm RSA -out %s -pkeyopt rsa_keygen_bits:3072" % key
-        )
+        cmd = ["openssl", "genpkey"] + CLIENT_KEY_GENPKEY_ARGS[key_type] + ["-out", key]
         subprocess_call(cmd, "Failed to create private key")
+        logging.info("Created %s client private key %s", key_type, key)
         read_only_mode = 0o400
         os.chmod(key, read_only_mode)
 
@@ -3242,11 +3317,17 @@ def check_and_create_private_key(base_path=STATE_FILE_DIR):
 
 
 def create_certificate_signing_request(config_path, key_path, csr_path):
-    cmd = "openssl req -new -config %s -key %s -out %s" % (
+    cmd = [
+        "openssl",
+        "req",
+        "-new",
+        "-config",
         config_path,
+        "-key",
         key_path,
+        "-out",
         csr_path,
-    )
+    ]
     subprocess_call(cmd, "Failed to create certificate signing request (csr)")
 
 
@@ -3432,7 +3513,17 @@ def efs_client_info_builder(client_info):
 
 
 def create_public_key(private_key, public_key):
-    cmd = "openssl rsa -in %s -outform PEM -pubout -out %s" % (private_key, public_key)
+    cmd = [
+        "openssl",
+        "pkey",
+        "-in",
+        private_key,
+        "-outform",
+        "PEM",
+        "-pubout",
+        "-out",
+        public_key,
+    ]
     subprocess_call(cmd, "Failed to create public key")
 
 
@@ -3547,19 +3638,30 @@ def _kill_unexeced_child(process, args, spawn_timeout_sec):
         time.sleep(0.05)
 
 
+def format_command(cmd):
+    """Render an argument list as one shell-quoted string, for log messages."""
+    return " ".join(shlex.quote(arg) for arg in cmd)
+
+
 def subprocess_call(cmd, error_message):
-    """Helper method to run shell openssl command and to handle response error messages"""
+    """Run an openssl command and handle its error messages.
+
+    `cmd` is an argument list, passed to Popen as is. Paths in it come from the mountpoint and may
+    contain whitespace or start with '-', so the command is never built as a string and split.
+    """
     try:
         process = popen_with_spawn_deadline(
-            cmd.split(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True
+            list(cmd), stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True
         )
     except SpawnTimeoutError:
-        logging.error("%s. Command %s did not start", error_message, cmd)
+        logging.error(
+            "%s. Command %s did not start", error_message, format_command(cmd)
+        )
         return None
     try:
         output, err = process.communicate(timeout=OPENSSL_TIMEOUT_SEC)
     except subprocess.TimeoutExpired:
-        logging.error("%s. Command %s timed out", error_message, cmd)
+        logging.error("%s. Command %s timed out", error_message, format_command(cmd))
         process.kill()
         process.communicate()
         return None
@@ -3568,7 +3670,7 @@ def subprocess_call(cmd, error_message):
         logging.debug(
             '%s. Command %s failed, rc=%s, stdout="%s", stderr="%s"',
             error_message,
-            cmd,
+            format_command(cmd),
             rc,
             output,
             err,
@@ -3633,13 +3735,19 @@ def get_public_key_sha1(public_key):
     key = bytearray(base64.b64decode(key))
 
     # Parse the public key to pull out the actual key material by looking for the key BIT STRING
-    # Example:
+    # Example (RSA 3072):
     #     0:d=0  hl=4 l= 418 cons: SEQUENCE
     #     4:d=1  hl=2 l=  13 cons: SEQUENCE
     #     6:d=2  hl=2 l=   9 prim: OBJECT            :rsaEncryption
     #    17:d=2  hl=2 l=   0 prim: NULL
     #    19:d=1  hl=4 l= 399 prim: BIT STRING
-    cmd = "openssl asn1parse -inform PEM -in %s" % public_key
+    # Example (P-384):
+    #     0:d=0  hl=2 l= 118 cons: SEQUENCE
+    #     2:d=1  hl=2 l=  16 cons: SEQUENCE
+    #     4:d=2  hl=2 l=   7 prim: OBJECT            :id-ecPublicKey
+    #    13:d=2  hl=2 l=   5 prim: OBJECT            :secp384r1
+    #    20:d=1  hl=2 l=  98 prim: BIT STRING
+    cmd = ["openssl", "asn1parse", "-inform", "PEM", "-in", public_key]
     result = subprocess_call(
         cmd, "Unable to ASN1 parse public key file, %s, correctly" % public_key
     )
@@ -3661,9 +3769,9 @@ def get_public_key_sha1(public_key):
     # DER encoding TLV (Tag, Length, Value)
     # - the first octet (byte) is the tag (type)
     # - the next octets are the length - "definite form"
-    #   - the first octet always has the high order bit (8) set to 1
-    #   - the remaining 127 bits are used to encode the number of octets that follow
-    #   - the following octets encode, as big-endian, the length (which may be 0) as a number of octets
+    #   - short form (length < 128): one octet, high order bit (8) set to 0, holding the length
+    #   - long form: the first octet has the high order bit (8) set to 1 and the remaining 7 bits encode the
+    #     number of octets that follow; those octets encode, as big-endian, the length
     # - the remaining octets are the "value" aka content
     #
     # For a BIT STRING, the first octet of the value is used to signify the number of unused bits that exist in the last
@@ -3676,10 +3784,17 @@ def get_public_key_sha1(public_key):
     #   - 82 - 2 length octets to follow (ignore high order bit)
     #   - 018f - length of 399
     #   - 00 - no unused bits in the last content byte
+    #   036200...<subjectPublicKey> (P-384)
+    #   - 03 - BIT STRING tag
+    #   - 62 - short form length of 98
+    #   - 00 - no unused bits in the last content byte
     offset = int(key_line.split(":")[0])
     key = key[offset:]
 
-    num_length_octets = key[1] & 0b01111111
+    if key[1] & 0b10000000:
+        num_length_octets = key[1] & 0b01111111
+    else:
+        num_length_octets = 0
 
     # Exclude the tag (1), length (1 + num_length_octets), and number of unused bits (1)
     offset = 1 + 1 + num_length_octets + 1

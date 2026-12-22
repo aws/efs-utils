@@ -1759,7 +1759,7 @@ pub struct dirlist4 {
     pub eof: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct entry4 {
     pub cookie: nfs_cookie4,
     pub name: component4,
@@ -10636,8 +10636,7 @@ impl<In: xdr_codec::Read> xdr_codec::Unpack<In> for deviceid4 {
         Ok((
             {
                 let (v, usz) = {
-                    let mut buf: [u8; NFS4_DEVICEID4_SIZE as usize] =
-                        unsafe { ::std::mem::uninitialized() };
+                    let mut buf = [0u8; NFS4_DEVICEID4_SIZE as usize];
                     let sz = xdr_codec::unpack_opaque_array(
                         input,
                         &mut buf[..],
@@ -13869,8 +13868,7 @@ impl<In: xdr_codec::Read> xdr_codec::Unpack<In> for sessionid4 {
         Ok((
             {
                 let (v, usz) = {
-                    let mut buf: [u8; NFS4_SESSIONID_SIZE as usize] =
-                        unsafe { ::std::mem::uninitialized() };
+                    let mut buf = [0u8; NFS4_SESSIONID_SIZE as usize];
                     let sz = xdr_codec::unpack_opaque_array(
                         input,
                         &mut buf[..],
@@ -14347,7 +14345,7 @@ impl<In: xdr_codec::Read> xdr_codec::Unpack<In> for stateid4 {
                 },
                 other: {
                     let (v, fsz) = {
-                        let mut buf: [u8; 12i64 as usize] = unsafe { ::std::mem::uninitialized() };
+                        let mut buf = [0u8; 12i64 as usize];
                         let sz =
                             xdr_codec::unpack_opaque_array(input, &mut buf[..], 12i64 as usize)?;
                         (buf, sz)
@@ -14430,8 +14428,7 @@ impl<In: xdr_codec::Read> xdr_codec::Unpack<In> for verifier4 {
         Ok((
             {
                 let (v, usz) = {
-                    let mut buf: [u8; NFS4_VERIFIER_SIZE as usize] =
-                        unsafe { ::std::mem::uninitialized() };
+                    let mut buf = [0u8; NFS4_VERIFIER_SIZE as usize];
                     let sz = xdr_codec::unpack_opaque_array(
                         input,
                         &mut buf[..],

@@ -1,14 +1,50 @@
-# Install Pre-built efs-utils
+# Install from a Package Repository or Manager
 
-For supported distributions (see [README](README.md#efs-utils)), you can install a pre-built efs-utils
+## Install Pre-built efs-utils
+
+For supported distributions (see [README](README.md)), you can install a pre-built efs-utils
 
 ```bash
 curl https://amazon-efs-utils.aws.com/efs-utils-installer.sh | sudo sh -s -- --install
 ```
 
+## For Amazon Linux distributions
+
+For Amazon Linux users, the simplest way to install `efs-utils` is from Amazon's repositories:
+
+```bash
+sudo yum -y install amazon-efs-utils
+```
+
+## Install via AWS Systems Manager Distributor
+You can use AWS Systems Manager Distributor to automatically install or update `amazon-efs-utils`. For more information, see [Using AWS Systems Manager to automatically install or update Amazon EFS clients](https://docs.aws.amazon.com/efs/latest/ug/manage-efs-utils-with-aws-sys-manager.html). Prerequisites for using AWS Systems Manager Distributor to install or update amazon-efs-utils include:
+
+1.	AWS Systems Manager agent is installed on the distribution (pre-installed on `Amazon Linux` and `Ubuntu`; for other distributions, see [install AWS Systems Manager agent on Linux EC2 instance](https://docs.aws.amazon.com/systems-manager/latest/userguide/sysman-install-ssm-agent.html)).
+
+2. Instance is attached with IAM role with AWS managed policy `AmazonElasticFileSystemsUtils`, this policy will enable your instance to be managed by
+ AWS Systems Manager agent, also it contains permissions to support specific features.
+
+## For macOS Tahoe, Sequoia, Sonoma, and Ventura distributions
+
+For EC2 Mac instances running macOS Tahoe, Sonoma, or Ventura, you can install amazon-efs-utils from the [homebrew-aws](https://github.com/aws/homebrew-aws) repository. This is supported on only EC2 instances, not for local Mac computers. macOS is unsupported for S3 file systems.
+```bash
+brew install amazon-efs-utils
+```
+
+This installs amazon-efs-utils in:
+- Intel Macs: `/usr/local/Cellar/amazon-efs-utils`
+- Apple Silicon Macs: `/opt/homebrew/Cellar/amazon-efs-utils`
+
+Follow the instructions in caveats when using efs-utils on EC2 Mac instance for the first time. To check the package caveats run the command below:
+```bash
+brew info amazon-efs-utils
+```
+
 # Building efs-utils from Source
 
 This guide provides detailed instructions for building `efs-utils` from source on various Linux distributions.
+
+Building from source requires Rust 1.94.1+, Cargo, Go 1.17.13+, CMake 3.5+, GCC/G++, and Perl. See [Building efs-utils from Source](#building-efs-utils-from-source) below for detailed build instructions for your distribution.
 
 ## Build Prerequisites
 

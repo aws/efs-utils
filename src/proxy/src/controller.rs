@@ -11,6 +11,7 @@ use crate::{
     config_parser::{ProxyConfig, ENDPOINT_MODE},
     connections::{configure_stream, PartitionFinder, ProxyStream},
     error::{ConnectError, RpcError},
+    live_handoff::{self, BundleInfo, HandoffReport},
     proxy::Proxy,
     proxy_builder::ProxyBuilder,
     proxy_identifier::ProxyIdentifier,
@@ -103,6 +104,8 @@ pub enum Event<S> {
     ProxyUpdate(PerformanceStats),
     ConnectionSuccess(Option<PartitionId>, Vec<S>, ScaleUpConfig),
     ConnectionFail(Option<ScaleUpConfig>),
+    /// A live handoff ended, committed or not.
+    HandoffEnded(HandoffReport),
 }
 
 enum EventResult<S> {
@@ -132,6 +135,9 @@ pub(crate) struct IncarnationState<S: ProxyStream> {
     connection_state: ConnectionSearchState,
     pub num_connections: u16,
     events_tx: mpsc::Sender<Event<S>>,
+    // The identity the scale-up in progress binds its connections as. A live handoff changes
+    // `proxy_id`, after which those connections belong to a binding no longer in use.
+    scale_up_proxy_id: Option<ProxyIdentifier>,
 }
 
 impl<S: ProxyStream> IncarnationState<S> {
@@ -148,6 +154,7 @@ impl<S: ProxyStream> IncarnationState<S> {
             connection_state: ConnectionSearchState::Idle,
             num_connections,
             events_tx,
+            scale_up_proxy_id: None,
         }
     }
 }
@@ -169,6 +176,11 @@ pub struct Controller<S: ProxyStream> {
     pub reachability_emit_period: Duration,
     // Consecutive failed connects, driving reconnect_backoff.
     pub consecutive_connect_failures: u32,
+    // Incarnations in a row whose HELLO(SOURCE) got no reply. At MAX_UNANSWERED_HELLOS,
+    // incarnations say no HELLO until efs-proxy restarts.
+    pub unanswered_hellos: u32,
+    // Set once an upstream connection is established; arms max_reconnect_attempts.
+    pub has_connected: bool,
     // Decides whether a loopback peer is the kernel NFS client.
     pub peer_verifier:
         fn(std::net::SocketAddr, std::net::SocketAddr) -> crate::peer_owner::PeerVerdict,
@@ -217,6 +229,8 @@ impl<S: ProxyStream> Controller<S> {
             last_reachability_emit_at: None,
             reachability_emit_period: METRICS_EMISSION_PERIOD,
             consecutive_connect_failures: 0,
+            unanswered_hellos: 0,
+            has_connected: false,
             peer_verifier: crate::peer_owner::verify_loopback_peer,
         }
     }
@@ -281,13 +295,21 @@ impl<S: ProxyStream> Controller<S> {
                 }
             }
 
-            // Admit only the kernel NFS client, before forwarding any data.
-            let verdict =
-                verify_peer(self.peer_verifier, peer_addr, self.listener.local_addr()).await;
-            if let crate::peer_owner::PeerVerdict::Reject(why) = verdict {
-                warn!("Rejecting connection on the loopback port from {peer_addr}: {why}");
-                drop(nfs_client);
-                continue;
+            // With `peer_owner_check`, admit only the kernel NFS client before forwarding any
+            // data: a trusted peer address, or a peer that passes the loopback peer check.
+            let trusted = self
+                .proxy_config
+                .nested_config
+                .trusted_peer_addrs
+                .contains(&peer_addr.ip());
+            if self.proxy_config.nested_config.peer_owner_check && !trusted {
+                let verdict =
+                    verify_peer(self.peer_verifier, peer_addr, self.listener.local_addr()).await;
+                if let crate::peer_owner::PeerVerdict::Reject(why) = verdict {
+                    warn!("Rejecting connection on the loopback port from {peer_addr}: {why}");
+                    drop(nfs_client);
+                    continue;
+                }
             }
 
             // Set init_deadline to be 1 second less than the `proxy_init_timeout_sec`, as we
@@ -332,6 +354,7 @@ impl<S: ProxyStream> Controller<S> {
 
                     match result {
                         Ok((s, partition_id, scale_up_config)) => {
+                            self.has_connected = true;
                             (partition_id, vec![s], scale_up_config)
                         }
                         Err(e) => {
@@ -350,6 +373,9 @@ impl<S: ProxyStream> Controller<S> {
                                 self.proxy_config.nested_config.fs_id,
                                 self.consecutive_connect_failures
                             );
+                            if self.reconnect_attempts_exhausted() {
+                                return Some(self.exit_reconnect_attempts_exhausted().await);
+                            }
                             // Race the backoff against shutdown so a cancel isn't blocked by it.
                             tokio::select! {
                                 _ = tokio::time::sleep(backoff) => continue,
@@ -366,15 +392,8 @@ impl<S: ProxyStream> Controller<S> {
             }
 
             // Skip channel init if read bypass is not requested
-            let channel_init_config = if !self
-                .proxy_config
-                .nested_config
-                .read_bypass_config
-                .requested
-            {
-                ChannelInitConfig::default()
-            } else {
-                let configs = vec![ChannelConfigArgs::AWSFILE_READ_BYPASS_V2(
+            let channel_configs = if self.proxy_config.nested_config.read_bypass_config.requested {
+                vec![ChannelConfigArgs::AWSFILE_READ_BYPASS_V2(
                     AwsFileReadBypassConfigArgsV2 {
                         enabled: self.proxy_config.nested_config.read_bypass_config.enabled,
                         efs_utils_version: self
@@ -384,11 +403,16 @@ impl<S: ProxyStream> Controller<S> {
                             .as_bytes()
                             .to_vec(),
                     },
-                )];
-
+                )]
+            } else {
+                Vec::new()
+            };
+            let channel_init_config = if channel_configs.is_empty() {
+                ChannelInitConfig::default()
+            } else {
                 let channel_init_args = AwsFileChannelInitArgs {
                     minor_version: AWSFILE_CHANNEL_INIT_MINOR_VERSION,
-                    configs,
+                    configs: channel_configs.clone(),
                 };
 
                 match rpc_client
@@ -440,16 +464,89 @@ impl<S: ProxyStream> Controller<S> {
                 partition_servers.len() as u16,
             );
 
-            let mut proxy = ProxyBuilder::build_proxy(
-                nfs_client,
-                partition_servers,
-                status_events_tx,
-                shutdown.clone(),
-                self.proxy_config.clone(),
-                channel_init_config,
-                s3_client,
-            )
-            .await;
+            // With live handoff enabled, and every negotiated channel-config arm one whose client
+            // side survives a handoff, every connection says HELLO; the incarnation runs on the
+            // handoff data path only if all of them can be handed off.
+            let read_bypass_active = ProxyBuilder::<S>::read_bypass_active(
+                &self.proxy_config,
+                &channel_init_config,
+                s3_client.is_some(),
+            );
+            let handoff_source = if self.proxy_config.nested_config.live_handoff_enabled
+                && self.unanswered_hellos < live_handoff::MAX_UNANSWERED_HELLOS
+                && live_handoff::may_say_hello(&channel_configs, read_bypass_active)
+            {
+                match live_handoff::probe_source(&mut partition_servers).await {
+                    live_handoff::SourceProbe::Capable(probe) => {
+                        self.unanswered_hellos = 0;
+                        Some(probe)
+                    }
+                    live_handoff::SourceProbe::NotCapable => {
+                        self.unanswered_hellos = 0;
+                        None
+                    }
+                    live_handoff::SourceProbe::Unanswered => {
+                        // As after a channel init that timed out on reused connections: the NFS
+                        // client reconnects, and its next incarnation dials fresh connections.
+                        self.unanswered_hellos += 1;
+                        let hello_off =
+                            self.unanswered_hellos >= live_handoff::MAX_UNANSWERED_HELLOS;
+                        warn!(
+                            "event=live_handoff_hello_unanswered unanswered={} helloOffUntilRestart={hello_off} A connection may hold part of a reply; closing it and starting again",
+                            self.unanswered_hellos
+                        );
+                        ready_connections = None;
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+
+            let mut proxy = match handoff_source {
+                None => {
+                    ProxyBuilder::build_proxy(
+                        nfs_client,
+                        partition_servers,
+                        status_events_tx,
+                        shutdown.clone(),
+                        self.proxy_config.clone(),
+                        channel_init_config,
+                        s3_client,
+                    )
+                    .await
+                }
+                Some(probe) => {
+                    let source = BundleInfo {
+                        proxy_id: self.proxy_id,
+                        partition_id,
+                        scale_up_config: Some(self.scale_up_config),
+                        server_id: probe.server_id,
+                        state_format_versions: probe.state_format_versions,
+                        target: self.partition_finder.current_target().await,
+                    };
+                    let proxy = ProxyBuilder::build_handoff_proxy(
+                        nfs_client,
+                        partition_servers,
+                        status_events_tx.clone(),
+                        shutdown.clone(),
+                        self.proxy_config.clone(),
+                        channel_init_config,
+                        s3_client,
+                        source,
+                    )
+                    .await;
+                    if let Some(runtime) = proxy.handoff() {
+                        live_handoff::spawn_coordinator(
+                            runtime.clone(),
+                            self.partition_finder.clone(),
+                            self.proxy_config.clone(),
+                            status_events_tx,
+                        );
+                    }
+                    proxy
+                }
+            };
 
             let incarnation_start = Instant::now();
             let status_loop_result = self
@@ -462,6 +559,11 @@ impl<S: ProxyStream> Controller<S> {
                 )
                 .await;
 
+            // A handoff that ended this incarnation may have bound identities after the status
+            // loop stopped listening for its HandoffEnded event.
+            if let Some(bound) = proxy.handoff().and_then(|h| h.board.highest_bound()) {
+                self.skip_incarnations_up_to(bound);
+            }
             let handed_over = match status_loop_result {
                 StatusLoopResult::RestartWithConnections(connections) => {
                     ready_connections = Some(connections);
@@ -502,6 +604,10 @@ impl<S: ProxyStream> Controller<S> {
                 reason => return reason,
             }
 
+            if backoff.is_some() && self.reconnect_attempts_exhausted() {
+                return Some(self.exit_reconnect_attempts_exhausted().await);
+            }
+
             if let Some(backoff) = backoff {
                 let conn = self.partition_finder.conn_id().await;
                 let fs_id = &self.proxy_config.nested_config.fs_id;
@@ -523,6 +629,30 @@ impl<S: ProxyStream> Controller<S> {
                 }
             }
         }
+    }
+
+    /// Keeps a reconnect from reusing an incarnation value a live handoff has bound.
+    fn skip_incarnations_up_to(&mut self, bound: ProxyIdentifier) {
+        if bound.uuid == self.proxy_id.uuid && bound.incarnation > self.proxy_id.incarnation {
+            self.proxy_id = bound;
+        }
+    }
+
+    /// True once `max_reconnect_attempts` is set, the proxy has connected upstream, and that many
+    /// consecutive connects have failed since. Initial establishment never exhausts it.
+    fn reconnect_attempts_exhausted(&self) -> bool {
+        let limit = self.proxy_config.nested_config.max_reconnect_attempts;
+        self.has_connected && limit > 0 && u64::from(self.consecutive_connect_failures) >= limit
+    }
+
+    async fn exit_reconnect_attempts_exhausted(&self) -> ShutdownReason {
+        error!(
+            "conn={} event=reconnect_attempts_exhausted fsId={} Exiting after {} consecutive failed reconnects",
+            self.partition_finder.conn_id().await,
+            self.proxy_config.nested_config.fs_id,
+            self.consecutive_connect_failures
+        );
+        ShutdownReason::ReconnectAttemptsExhausted
     }
 
     /// Counts a short-lived incarnation as a failed connect and returns the backoff before the
@@ -632,7 +762,7 @@ impl<S: ProxyStream> Controller<S> {
             Event::ProxyUpdate(stats) => {
                 info!("Proxy performance: {:?}", stats);
 
-                if self.should_scale_up(state, stats) {
+                if !proxy.handoff_in_progress() && self.should_scale_up(state, stats) {
                     info!("Searching for a new connection");
                     if let Some(count) = self.scale_up_attempt_count.checked_add(1) {
                         self.scale_up_attempt_count = count;
@@ -640,6 +770,7 @@ impl<S: ProxyStream> Controller<S> {
 
                     state.connection_state =
                         ConnectionSearchState::SearchingAdditional(state.partition_id);
+                    state.scale_up_proxy_id = Some(state.proxy_id);
                     self.partition_finder
                         .scale_up_connection(
                             state.proxy_id,
@@ -652,13 +783,37 @@ impl<S: ProxyStream> Controller<S> {
             }
             Event::ConnectionSuccess(id, streams, scale_up_config) => {
                 info!("Established new TCP connection to {:?}", id);
+                let bound_as = state.scale_up_proxy_id.take();
+                let moved = bound_as.is_some_and(|p| p != state.proxy_id)
+                    || proxy.handoff_in_progress()
+                    || proxy
+                        .handoff()
+                        .is_some_and(|h| h.board.active_proxy_id() != bound_as);
+                if moved {
+                    // A live handoff moved this mount to another server while the search ran,
+                    // or is moving it now: these connections do not belong to it.
+                    info!(
+                        "Dropping {} new connections bound before a live handoff",
+                        streams.len()
+                    );
+                    drop(streams);
+                    state.connection_state = ConnectionSearchState::Idle;
+                    return Ok(EventResult::Ok);
+                }
                 if state.partition_id == id {
                     assert_eq!(
                         (self.scale_up_config.max_multiplexed_connections - 1) as usize,
                         streams.len()
                     );
-                    for stream in streams {
-                        ProxyBuilder::add_connection(proxy, stream).await;
+                    match proxy.handoff() {
+                        Some(handoff) => {
+                            handoff.add_scale_up_streams(state.proxy_id, streams).await
+                        }
+                        None => {
+                            for stream in streams {
+                                ProxyBuilder::add_connection(proxy, stream).await;
+                            }
+                        }
                     }
                 } else {
                     assert_eq!(
@@ -675,9 +830,24 @@ impl<S: ProxyStream> Controller<S> {
                 self.scale_up_config = scale_up_config;
             }
             Event::ConnectionFail(scale_up_config) => {
+                state.scale_up_proxy_id = None;
                 state.connection_state = ConnectionSearchState::Stop(Instant::now());
                 self.scale_up_config = scale_up_config.unwrap_or(self.scale_up_config);
                 info!("Connection failed");
+            }
+            Event::HandoffEnded(outcome) => {
+                self.skip_incarnations_up_to(outcome.last_incarnation);
+                if let Some(commit) = outcome.committed {
+                    info!(
+                        "Live handoff committed; now bound as incarnation {}",
+                        commit.proxy_id.incarnation
+                    );
+                    state.proxy_id = commit.proxy_id;
+                    state.partition_id = commit.partition_id;
+                    state.num_connections = 1;
+                    state.connection_state = ConnectionSearchState::Idle;
+                    self.scale_up_config = commit.scale_up_config.unwrap_or(self.scale_up_config);
+                }
             }
         }
         debug!("ScaleUpConfig: {:#?}", self.scale_up_config);
@@ -898,6 +1068,8 @@ mod tests {
             // Smaller than the 10s status-loop tick so every tick clears the dedupe window.
             reachability_emit_period: Duration::from_secs(1),
             consecutive_connect_failures: 0,
+            unanswered_hellos: 0,
+            has_connected: false,
             peer_verifier: |_, _| crate::peer_owner::PeerVerdict::Admit,
         };
 
@@ -1216,6 +1388,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn rejected_peer_is_not_served() {
         let (addr, mut controller, mut rx) = make_signaling_controller().await;
+        controller.proxy_config.nested_config.peer_owner_check = true;
         controller.peer_verifier =
             |_, _| crate::peer_owner::PeerVerdict::Reject("test reject".to_string());
         let _handle = spawn_run(controller);
@@ -1227,6 +1400,25 @@ mod tests {
         assert!(
             rx.try_recv().is_err(),
             "a rejected peer was served: establish_connection was reached"
+        );
+    }
+
+    // Without `peer_owner_check`, the verifier is not consulted.
+    #[tokio::test(start_paused = true)]
+    async fn peer_is_served_when_check_is_off() {
+        let (addr, mut controller, mut rx) = make_signaling_controller().await;
+        assert!(!controller.proxy_config.nested_config.peer_owner_check);
+        controller.peer_verifier =
+            |_, _| crate::peer_owner::PeerVerdict::Reject("test reject".to_string());
+        let _handle = spawn_run(controller);
+
+        let mut peer = TcpStream::connect(addr).await.unwrap();
+        peer.write_all(&[0x80, 0, 0, 0]).await.unwrap();
+
+        tokio::time::sleep(PEEK_FIRST_BYTE_TIMEOUT + Duration::from_secs(5)).await;
+        assert!(
+            rx.try_recv().is_ok(),
+            "peer was not served with peer_owner_check off"
         );
     }
 
@@ -1265,6 +1457,97 @@ mod tests {
             .on_incarnation_end(MIN_HEALTHY_INCARNATION, true)
             .is_none());
         assert_eq!(controller.consecutive_connect_failures, 0);
+    }
+
+    #[tokio::test]
+    async fn reconnect_attempts_are_exhausted_only_after_connecting() {
+        let publisher = Arc::new(MockCloudWatchClient::new());
+        let mut controller = make_test_controller(publisher, Duration::from_secs(60)).await;
+        controller.consecutive_connect_failures = 3;
+
+        // Unset: retry forever.
+        controller.has_connected = true;
+        assert!(!controller.reconnect_attempts_exhausted());
+
+        controller.proxy_config.nested_config.max_reconnect_attempts = 3;
+        assert!(controller.reconnect_attempts_exhausted());
+
+        // Initial establishment never exhausts it.
+        controller.has_connected = false;
+        assert!(!controller.reconnect_attempts_exhausted());
+
+        controller.has_connected = true;
+        controller.consecutive_connect_failures = 2;
+        assert!(!controller.reconnect_attempts_exhausted());
+    }
+
+    // Sends an NFS client's first bytes and waits for the controller to try to connect upstream.
+    async fn send_nfs_client(addr: std::net::SocketAddr, rx: &mut mpsc::UnboundedReceiver<()>) {
+        let mut nfs_client = TcpStream::connect(addr).await.unwrap();
+        nfs_client.write_all(&[0x80, 0, 0, 0x28]).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(120), rx.recv())
+            .await
+            .expect("controller tried to connect")
+            .unwrap();
+    }
+
+    // After the proxy has connected, failed reconnects end the controller at the limit.
+    #[tokio::test(start_paused = true)]
+    async fn failed_reconnects_exhaust_max_reconnect_attempts() {
+        let (addr, mut controller, mut rx) = make_signaling_controller().await;
+        controller.proxy_config.nested_config.max_reconnect_attempts = 3;
+        controller.has_connected = true;
+        let handle = spawn_run(controller);
+
+        for _ in 0..3 {
+            send_nfs_client(addr, &mut rx).await;
+        }
+
+        let reason = tokio::time::timeout(Duration::from_secs(60), handle)
+            .await
+            .expect("controller exited")
+            .unwrap();
+        assert_eq!(reason, Some(ShutdownReason::ReconnectAttemptsExhausted));
+    }
+
+    // Failures before the first connection never end the controller.
+    #[tokio::test(start_paused = true)]
+    async fn initial_connect_failures_do_not_exhaust_max_reconnect_attempts() {
+        let (addr, mut controller, mut rx) = make_signaling_controller().await;
+        controller.proxy_config.nested_config.max_reconnect_attempts = 2;
+        let handle = spawn_run(controller);
+
+        for _ in 0..5 {
+            send_nfs_client(addr, &mut rx).await;
+        }
+
+        assert!(!handle.is_finished());
+        handle.abort();
+    }
+
+    // Connections that end within MIN_HEALTHY_INCARNATION count toward the limit, and the first
+    // successful connect arms it. Real time: the incarnation ends on socket I/O.
+    #[tokio::test]
+    async fn short_lived_incarnations_exhaust_max_reconnect_attempts() {
+        let (addr, mut controller, mut rx, mut status_requester) =
+            crate::test_utils::make_signaling_controller_with(true).await;
+        controller.proxy_config.nested_config.max_reconnect_attempts = 3;
+        let handle = spawn_run(controller);
+
+        let mut restarts = 0;
+        for _ in 0..3 {
+            send_nfs_client(addr, &mut rx).await;
+            restarts = status_requester
+                .wait_for_restart_above(restarts)
+                .await
+                .unwrap();
+        }
+
+        let reason = tokio::time::timeout(Duration::from_secs(10), handle)
+            .await
+            .expect("controller exited")
+            .unwrap();
+        assert_eq!(reason, Some(ShutdownReason::ReconnectAttemptsExhausted));
     }
 
     // Each connect succeeds but the connection is already closed by the peer, so the

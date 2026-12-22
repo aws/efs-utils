@@ -30,6 +30,10 @@ fn platform_blocks_readahead_cache(on_lambda: bool, on_ecs: bool) -> bool {
     on_ecs || on_lambda
 }
 
+/// Shuttle scenarios for the cache: reads racing their loads, eviction and failed S3 reads.
+#[cfg(all(test, feature = "shuttle"))]
+mod shuttle_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;

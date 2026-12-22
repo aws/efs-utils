@@ -241,6 +241,15 @@ impl FileReadAheadCache {
         self.file_states.len()
     }
 
+    /// Every file's readahead state.
+    #[cfg(all(test, feature = "shuttle"))]
+    pub(crate) fn file_states_for_test(&self) -> Vec<Arc<FileReadAheadState>> {
+        self.file_states
+            .iter()
+            .map(|entry| Arc::clone(entry.value()))
+            .collect()
+    }
+
     /// Called when caching fails due to memory pressure - suppresses readahead temporarily
     pub fn suppress_readahead(&self) {
         let until = get_current_time_ms() + READAHEAD_BACKOFF_MS;

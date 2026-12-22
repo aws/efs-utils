@@ -50,9 +50,51 @@ const USER_TIMEOUT: Duration = Duration::from_secs(75);
 pub trait ProxyStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> ProxyStream for T {}
 
+/// An address to dial instead of a finder's default one, with the endpoint mount token
+/// that admits a connection to it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct UpstreamTarget {
+    pub remote_addr: String,
+    pub mount_token: Option<String>,
+}
+
+impl std::fmt::Debug for UpstreamTarget {
+    /// The mount token authorizes the connection, so only its presence is reported.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpstreamTarget")
+            .field("remote_addr", &self.remote_addr)
+            .field(
+                "mount_token",
+                &self.mount_token.as_ref().map(|_| "[redacted]"),
+            )
+            .finish()
+    }
+}
+
 #[async_trait]
 pub trait PartitionFinder<S: ProxyStream> {
     async fn create_connect_future(&self) -> BoxFuture<'static, Result<S, ConnectError>>;
+
+    /// A connect future to `target`, or to the default address when `target` is None. The
+    /// finder's own configuration is not changed. A finder with one fixed address ignores
+    /// `target`.
+    async fn create_connect_future_to(
+        &self,
+        target: Option<&UpstreamTarget>,
+    ) -> BoxFuture<'static, Result<S, ConnectError>> {
+        let _ = target;
+        self.create_connect_future().await
+    }
+
+    /// The default address later connections are dialed at, if the finder has one.
+    async fn current_target(&self) -> Option<UpstreamTarget> {
+        None
+    }
+
+    /// Makes `target` the default address for later connections.
+    async fn adopt_target(&self, target: &UpstreamTarget) {
+        let _ = target;
+    }
 
     /// Connection trace id (`conn`) for this finder's connections, logged on
     /// lifecycle events; `"unknown"` when unavailable.
@@ -383,15 +425,37 @@ pub struct PlainTextPartitionFinder {
     pub mount_target_addr: String,
 }
 
-#[async_trait]
-impl PartitionFinder<TcpStream> for PlainTextPartitionFinder {
-    async fn create_connect_future(&self) -> BoxFuture<'static, Result<TcpStream, ConnectError>> {
-        let mount_target_address = self.mount_target_addr.clone();
+impl PlainTextPartitionFinder {
+    fn connect_future(address: String) -> BoxFuture<'static, Result<TcpStream, ConnectError>> {
         Box::pin(async move {
-            match TcpStream::connect(mount_target_address).await {
+            match TcpStream::connect(address).await {
                 Ok(tcp_stream) => Ok(configure_stream(tcp_stream, true)),
                 Err(e) => Err(ConnectError::IoError(e)),
             }
+        })
+    }
+}
+
+#[async_trait]
+impl PartitionFinder<TcpStream> for PlainTextPartitionFinder {
+    async fn create_connect_future(&self) -> BoxFuture<'static, Result<TcpStream, ConnectError>> {
+        Self::connect_future(self.mount_target_addr.clone())
+    }
+
+    async fn create_connect_future_to(
+        &self,
+        target: Option<&UpstreamTarget>,
+    ) -> BoxFuture<'static, Result<TcpStream, ConnectError>> {
+        match target {
+            Some(t) => Self::connect_future(t.remote_addr.clone()),
+            None => self.create_connect_future().await,
+        }
+    }
+
+    async fn current_target(&self) -> Option<UpstreamTarget> {
+        Some(UpstreamTarget {
+            remote_addr: self.mount_target_addr.clone(),
+            mount_token: None,
         })
     }
 }
@@ -417,6 +481,32 @@ impl PartitionFinder<TlsStream<TcpStream>> for TlsPartitionFinder {
 
     async fn conn_id(&self) -> String {
         self.tls_config.lock().await.conn_id()
+    }
+
+    async fn create_connect_future_to(
+        &self,
+        target: Option<&UpstreamTarget>,
+    ) -> BoxFuture<'static, Result<TlsStream<TcpStream>, ConnectError>> {
+        let mut tls_config_copy = self.tls_config.lock().await.clone();
+        if let Some(t) = target {
+            tls_config_copy.remote_addr = t.remote_addr.clone();
+            tls_config_copy.endpoint_mount_token = t.mount_token.clone();
+        }
+        Box::pin(establish_tls_stream(tls_config_copy))
+    }
+
+    async fn current_target(&self) -> Option<UpstreamTarget> {
+        let config = self.tls_config.lock().await;
+        Some(UpstreamTarget {
+            remote_addr: config.remote_addr.clone(),
+            mount_token: config.endpoint_mount_token.clone(),
+        })
+    }
+
+    async fn adopt_target(&self, target: &UpstreamTarget) {
+        let mut config = self.tls_config.lock().await;
+        config.remote_addr = target.remote_addr.clone();
+        config.endpoint_mount_token = target.mount_token.clone();
     }
 }
 

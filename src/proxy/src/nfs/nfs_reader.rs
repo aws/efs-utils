@@ -161,6 +161,17 @@ impl<E: Debug + Clone, S: ProxyStream> ServerSocketReader<S> for NfsServerReader
         NfsReader::run(self, read_half, None, shutdown).await
     }
 
+    async fn process_batch(&mut self, rpc_batch: RpcBatch) -> Result<(), ShutdownReason> {
+        let result = match self.parser.parse(rpc_batch) {
+            Ok(batch) => self.dispatcher.dispatch(batch).await,
+            Err(parse_error) => self.dispatcher.handle_parse_error(parse_error).await,
+        };
+        result.map_err(|e| {
+            error!("Error sending message batch to dispatcher {:?}", e);
+            ShutdownReason::NeedsRestart
+        })
+    }
+
     #[cfg(test)]
     fn get_domain(&self) -> &'static str {
         self.domain_name

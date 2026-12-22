@@ -26,6 +26,7 @@ extern crate error_chain;
 use byteorder::{BigEndian, ReadBytesExt, WriteBytesExt};
 use std::borrow::{Borrow, Cow};
 use std::cmp::min;
+use std::convert::TryFrom;
 pub use std::io::{Read, Write};
 use std::ops::Deref;
 
@@ -202,8 +203,8 @@ where
     unpack_array_with(input, array, arraysz, set, drop, defl)
 }
 
-/// Specialized variant of `unpack_array` which initializes the element via a callback. This is primarily
-/// so that the array can be uninitialized, and we initialize it element at a time with `ptr::write()`.
+/// Variant of `unpack_array` that stores each element decoded for `array` through `set`. When decoding
+/// one of those elements fails, it calls `drop` on each element already stored.
 #[inline]
 pub fn unpack_array_with<In, T>(
     input: &mut In,
@@ -261,6 +262,27 @@ where
     assert!(rsz % 4 == 0);
 
     Ok(rsz)
+}
+
+/// Unpack a fixed-size array of `N` elements and return it by value.
+///
+/// Decoding stops at the first element that fails, and the elements decoded before it are dropped.
+pub fn unpack_fixed_array<In, T, const N: usize>(input: &mut In) -> Result<([T; N], usize)>
+where
+    In: Read,
+    T: Unpack<In>,
+{
+    let mut items = Vec::with_capacity(N);
+    let mut rsz = 0;
+    for _ in 0..N {
+        let (item, sz) = T::unpack(input)?;
+        rsz += sz;
+        items.push(item);
+    }
+    match <[T; N]>::try_from(items) {
+        Ok(array) => Ok((array, rsz)),
+        Err(_) => unreachable!("the loop decoded exactly N elements"),
+    }
 }
 
 /// Unpack a fixed-sized opaque array

@@ -52,3 +52,47 @@ pub enum RpcError {
     #[error("awsfile_channel_init rpc timed out")]
     ChannelInitTimeout,
 }
+
+impl RpcError {
+    /// Whether the call got no reply: its connection failed, or it timed out. Every other error
+    /// is the peer's reply, or a failure to encode the call or to decode the reply.
+    pub fn no_reply(&self) -> bool {
+        match self {
+            Self::IoError(_) | Self::ChannelInitTimeout => true,
+            Self::MalformedResponse
+            | Self::Denied
+            | Self::GarbageArgs
+            | Self::ProgramUnavailable
+            | Self::ProgramMismatch { .. }
+            | Self::ProcedureUnavailable
+            | Self::SystemError
+            | Self::SerializationError(_)
+            | Self::InvalidParams
+            | Self::XdrCodecError(_)
+            | Self::OncRpc(_)
+            | Self::AwsFileChannelInitFailure(_) => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_connection_or_a_timeout_is_no_reply() {
+        let timed_out = RpcError::IoError(std::io::ErrorKind::TimedOut.into());
+        let reset = RpcError::IoError(std::io::ErrorKind::ConnectionReset.into());
+        assert!(timed_out.no_reply());
+        assert!(reset.no_reply());
+        assert!(RpcError::ChannelInitTimeout.no_reply());
+    }
+
+    #[test]
+    fn what_the_peer_answered_is_a_reply() {
+        assert!(!RpcError::ProcedureUnavailable.no_reply());
+        assert!(!RpcError::ProgramUnavailable.no_reply());
+        assert!(!RpcError::Denied.no_reply());
+        assert!(!RpcError::MalformedResponse.no_reply());
+    }
+}

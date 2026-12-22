@@ -4,6 +4,7 @@
 # for the specific language governing permissions and limitations under
 # the License.
 import errno
+import hashlib
 import json
 import logging
 import os
@@ -125,12 +126,13 @@ def _create_certificate_and_state(
     ap_id=None,
     remove_cert=False,
     client_info=None,
+    mount_name=MOUNT_NAME,
 ):
     config = _get_config()
     good_ap_id = AP_ID if ap_id else None
     certificate_utils.create_certificate(
         config,
-        MOUNT_NAME,
+        mount_name,
         COMMON_NAME,
         REGION,
         FS_ID,
@@ -156,7 +158,7 @@ def _create_certificate_and_state(
         "commonName": COMMON_NAME,
         "certificate": os.path.join(tls_dict["mount_dir"], "certificate.pem"),
         "certificateCreationTime": timestamp,
-        "mountStateDir": MOUNT_NAME,
+        "mountStateDir": mount_name,
         "region": REGION,
         "fsId": FS_ID,
         "privateKey": pk_path,
@@ -598,7 +600,7 @@ def test_subprocess_call_returns_none_when_spawn_times_out(mocker):
         side_effect=watchdog.SpawnTimeoutError("did not exec"),
     )
 
-    assert watchdog.subprocess_call("openssl version", "Failed") is None
+    assert watchdog.subprocess_call(["openssl", "version"], "Failed") is None
 
 
 def test_subprocess_call_kills_command_that_times_out(mocker):
@@ -609,7 +611,7 @@ def test_subprocess_call_kills_command_that_times_out(mocker):
     ]
     mocker.patch("watchdog.popen_with_spawn_deadline", return_value=process)
 
-    assert watchdog.subprocess_call("openssl genpkey", "Failed") is None
+    assert watchdog.subprocess_call(["openssl", "genpkey"], "Failed") is None
     process.kill.assert_called_once()
     assert 2 == process.communicate.call_count
 
@@ -850,10 +852,10 @@ def _hex_serial(n):
     return serial if len(serial) % 2 == 0 else "0" + serial
 
 
-def _renew(tmpdir, config, with_iam):
+def _renew(tmpdir, config, with_iam, mount_name=MOUNT_NAME):
     return watchdog.recreate_certificate(
         config,
-        MOUNT_NAME,
+        mount_name,
         COMMON_NAME,
         FS_ID,
         CREDENTIALS_SOURCE if with_iam else None,
@@ -994,11 +996,11 @@ def _fail_openssl_ca(mocker, output_bytes=None):
     real_subprocess_call = watchdog.subprocess_call
 
     def fake(cmd, error_message):
-        if not cmd.startswith("openssl ca "):
+        if cmd[:2] != ["openssl", "ca"]:
             return real_subprocess_call(cmd, error_message)
         if output_bytes is None:
             return None
-        with open(cmd.split()[-1], "wb") as f:
+        with open(cmd[-1], "wb") as f:
             f.write(output_bytes)
         return b"", b""
 
@@ -1598,3 +1600,192 @@ def test_create_ca_conf_drops_malformed_expiration(mocker, tmpdir, caplog):
     assert config_body
     assert credentials_expiration is None
     assert "is not valid ISO-8601" in caplog.text
+
+
+# The state directory name comes from the mountpoint, so it can contain whitespace, a word that
+# starts with '-', or shell syntax. Each must reach openssl as part of a single path argument.
+UNSAFE_MOUNT_NAMES = [
+    "fs-deadbeef.mnt.my data.12345",
+    "fs-deadbeef.mnt.x -help y.12345",
+    "fs-deadbeef.mnt.x -engine y.12345",
+]
+
+
+@pytest.mark.parametrize("mount_name", UNSAFE_MOUNT_NAMES)
+@pytest.mark.parametrize("with_iam", [False, True])
+def test_recreate_certificate_with_unsafe_mount_name(
+    mocker, tmpdir, mount_name, with_iam
+):
+    mocker.patch("watchdog.get_utc_now", return_value=FIXED_DT)
+    config = _get_config()
+    pk_path = _get_mock_private_key_path(mocker, tmpdir)
+    tls_dict = watchdog.tls_paths_dictionary(mount_name, str(tmpdir))
+    _create_certificate_and_state(
+        tls_dict,
+        str(tmpdir),
+        pk_path,
+        FIXED_DT.strftime(DT_PATTERN),
+        security_credentials=CREDENTIALS if with_iam else None,
+        credentials_source=CREDENTIALS_SOURCE if with_iam else None,
+        ap_id=AP_ID,
+        mount_name=mount_name,
+    )
+    certificate = os.path.join(tls_dict["mount_dir"], "certificate.pem")
+    serial_before = _certificate_serial(certificate)
+
+    creation_time, _ = _renew(tmpdir, config, with_iam, mount_name=mount_name)
+
+    assert creation_time == FIXED_DT.strftime(DT_PATTERN)
+    assert _certificate_serial(certificate) != serial_before
+    assert not os.path.exists(certificate + ".new")
+    # Nothing outside the mount's directory was written, so no word of the name ran as a command
+    # or was taken as a separate path.
+    assert sorted(os.listdir(str(tmpdir))) == sorted(
+        ["privateKey.pem", STATE_FILE, mount_name]
+    )
+
+
+def test_subprocess_call_passes_argument_list_unchanged(mocker):
+    process = MagicMock()
+    process.communicate.return_value = (b"out", b"")
+    process.poll.return_value = 0
+    popen = mocker.patch("watchdog.popen_with_spawn_deadline", return_value=process)
+    cmd = ["openssl", "rsa", "-in", "/var/run/efs/a b -help/key.pem"]
+
+    assert (b"out", b"") == watchdog.subprocess_call(cmd, "Failed")
+    assert cmd == popen.call_args[0][0]
+
+
+def test_format_command_quotes_each_argument():
+    assert "openssl rsa -in '/var/run/efs/a b/key.pem'" == watchdog.format_command(
+        ["openssl", "rsa", "-in", "/var/run/efs/a b/key.pem"]
+    )
+
+
+P384_PUBLIC_KEY_BODY = (
+    "-----BEGIN PUBLIC KEY-----\n"
+    "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEfMTqogQJ0qOIL2cGlVgdHxzh9XYPVNru\n"
+    "aMphecbTDORK/ijafaDjB/MFO0fQHS/UCvK0DoICTaJc8psAJVetzItOrdhT0DGN\n"
+    "gMyIohqCdcnOUbr9z9UszHCH8tHoJWre\n"
+    "-----END PUBLIC KEY-----"
+)
+P384_SPKI_HEADER_LEN = 23  # SubjectPublicKeyInfo header, then the 97-byte EC point
+
+
+def _public_key_pem(path, is_certificate=False):
+    if is_certificate:
+        cmd = ["openssl", "x509", "-in", path, "-noout", "-pubkey"]
+    else:
+        cmd = ["openssl", "pkey", "-in", path, "-pubout"]
+    return subprocess.check_output(cmd)
+
+
+def test_get_public_key_sha1_p384(tmpdir):
+    # Short-form DER length for the BIT STRING; see the matching mount-side test.
+    fake_public_key_path = os.path.join(str(tmpdir), "fake_p384_public_key.pem")
+    tmpdir.join("fake_p384_public_key.pem").write(P384_PUBLIC_KEY_BODY)
+
+    assert (
+        watchdog.get_public_key_sha1(fake_public_key_path)
+        == "85755edc59190718d70f46ab8a31b960621a2876"
+    )
+
+
+def test_watchdog_key_types_match_mount_helper():
+    # The watchdog keeps its own copy of the key types; both must name and create keys the same way.
+    assert watchdog.CLIENT_KEY_GENPKEY_ARGS == constants.CLIENT_KEY_GENPKEY_ARGS
+    assert watchdog.DEFAULT_CLIENT_KEY_TYPE == constants.DEFAULT_CLIENT_KEY_TYPE
+
+
+def test_get_key_type_for_path(mocker, tmpdir, caplog):
+    pk_path = _get_mock_private_key_path(mocker, tmpdir)
+    p384_path = os.path.join(str(tmpdir), "privateKey-p384.pem")
+
+    assert watchdog.get_key_type_for_path(pk_path) == "rsa3072"
+    assert watchdog.get_key_type_for_path(p384_path) == "p384"
+    assert watchdog.get_key_type_for_path(None) == "rsa3072"
+    assert "Unknown private key" not in caplog.text
+
+    assert watchdog.get_key_type_for_path("/tmp/elsewhere.pem") == "rsa3072"
+    assert "Unknown private key /tmp/elsewhere.pem" in caplog.text
+
+
+@pytest.mark.parametrize("with_iam", [False, True])
+def test_refresh_certificate_uses_the_mounts_p384_key(mocker, tmpdir, with_iam):
+    # The tunnel loads the key named in the state file, so the renewed certificate must carry that key, not the
+    # shared RSA key. Otherwise the next TLS handshake fails (key mismatch) or EFS rejects the signature.
+    mocker.patch("watchdog.get_utc_now", return_value=FIXED_DT)
+    config = _get_config()
+    pk_path = _get_mock_private_key_path(mocker, tmpdir)
+    p384_path = os.path.join(str(tmpdir), "privateKey-p384.pem")
+    tls_dict = watchdog.tls_paths_dictionary(MOUNT_NAME, str(tmpdir))
+    certificate = os.path.join(tls_dict["mount_dir"], "certificate.pem")
+    four_hours_back = (FIXED_DT - timedelta(hours=4)).strftime(DT_PATTERN)
+
+    certificate_utils.create_certificate(
+        config,
+        MOUNT_NAME,
+        COMMON_NAME,
+        REGION,
+        FS_ID,
+        CREDENTIALS if with_iam else None,
+        AP_ID,
+        None,
+        base_path=str(tmpdir),
+        key_type="p384",
+    )
+    state = {
+        "pid": PID,
+        "commonName": COMMON_NAME,
+        "certificate": certificate,
+        "certificateCreationTime": four_hours_back,
+        "mountStateDir": MOUNT_NAME,
+        "region": REGION,
+        "fsId": FS_ID,
+        "privateKey": p384_path,
+        "accessPoint": AP_ID,
+    }
+    if with_iam:
+        state["awsCredentialsMethod"] = CREDENTIALS_SOURCE
+    with open(os.path.join(str(tmpdir), STATE_FILE), "w+") as f:
+        f.write(json.dumps(state))
+    os.remove(certificate)
+
+    watchdog.check_certificate(
+        config, state, str(tmpdir), STATE_FILE, SERVICE, base_path=str(tmpdir)
+    )
+
+    assert state["certificateCreationTime"] != four_hours_back
+    assert _public_key_pem(certificate, is_certificate=True) == _public_key_pem(
+        p384_path
+    )
+    assert not os.path.exists(pk_path)
+    if with_iam:
+        public_key = os.path.join(tls_dict["mount_dir"], "publicKey.pem")
+        der = subprocess.check_output(
+            ["openssl", "pkey", "-pubin", "-in", public_key, "-outform", "DER"]
+        )
+        expected = hashlib.sha1(der[P384_SPKI_HEADER_LEN:]).hexdigest()
+        assert watchdog.get_public_key_sha1(public_key) == expected
+        with open(os.path.join(tls_dict["mount_dir"], "config.conf")) as f:
+            assert "private_key = %s\n" % p384_path in f.read()
+
+
+def test_refresh_certificate_keeps_rsa_key_when_p384_key_exists(mocker, tmpdir):
+    # A mount made with the RSA key keeps it after client_key_type changes and another key type is created.
+    mocker.patch("watchdog.get_utc_now", return_value=FIXED_DT)
+    config = _get_config()
+    pk_path = _get_mock_private_key_path(mocker, tmpdir)
+    tls_dict = watchdog.tls_paths_dictionary(MOUNT_NAME, str(tmpdir))
+    four_hours_back = (FIXED_DT - timedelta(hours=4)).strftime(DT_PATTERN)
+    state = _create_certificate_and_state(
+        tls_dict, str(tmpdir), pk_path, four_hours_back, ap_id=AP_ID, remove_cert=True
+    )
+    watchdog.check_and_create_private_key(str(tmpdir), "p384")
+
+    watchdog.check_certificate(
+        config, state, str(tmpdir), STATE_FILE, SERVICE, base_path=str(tmpdir)
+    )
+
+    certificate = os.path.join(tls_dict["mount_dir"], "certificate.pem")
+    assert _public_key_pem(certificate, is_certificate=True) == _public_key_pem(pk_path)
